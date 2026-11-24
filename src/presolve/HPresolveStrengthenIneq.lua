@@ -16,10 +16,11 @@ local Result = HPresolve.Result
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
+local pairAdd, pairSub, pairMinus, pairTimes, pairTimesNum =
+    HighsCDouble.pairAdd, HighsCDouble.pairSub, HighsCDouble.pairMinus, HighsCDouble.pairTimes, HighsCDouble.pairTimesNum
 local math_max = math.max
 local band = bit.band
 
-local function D(x) return HighsCDouble.double(x) end
 
 function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
     local model = self.model
@@ -101,28 +102,40 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
                 -- this means that for scale = 1 we sum up an upper bound on constraint
                 -- activity, and for scale = -1 we sum up a lower bound on constraint
                 -- activity.
+                -- (the HighsCDouble temporaries on pairs; ub becomes a table only
+                -- where it is stored)
                 local comp
                 local weight = Avalue[pos] * scale
-                local ub = HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col])
+                -- ub = HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col])
+                local uhi, ulo = pairMinus(model.col_upper_[col], 0.0, model.col_lower_[col], 0.0)
+                local th, tl
                 if weight > 0 then
                     comp = 1
-                    maxviolation:add(HighsCDouble.new(model.col_upper_[col]) * weight)
+                    -- maxviolation:add(HighsCDouble.new(model.col_upper_[col]) * weight)
+                    th, tl = pairTimesNum(model.col_upper_[col], 0.0, weight)
                 else
                     comp = -1
-                    maxviolation:add(HighsCDouble.new(model.col_lower_[col]) * weight)
+                    -- maxviolation:add(HighsCDouble.new(model.col_lower_[col]) * weight)
+                    th, tl = pairTimesNum(model.col_lower_[col], 0.0, weight)
                     weight = -weight
                 end
+                maxviolation.hi, maxviolation.lo = pairAdd(maxviolation.hi, maxviolation.lo, th, tl)
 
+                -- weight * ub
+                th, tl = pairTimesNum(uhi, ulo, weight)
                 if model.integrality_[col] == HighsVarType.kContinuous then
-                    continuouscontribution:add(weight * ub)
-                elseif (weight * ub):le(primal_feastol) then
-                    smallcontribution:add(weight * ub)
+                    -- continuouscontribution:add(weight * ub)
+                    continuouscontribution.hi, continuouscontribution.lo =
+                        pairAdd(continuouscontribution.hi, continuouscontribution.lo, th, tl)
+                elseif th + tl <= primal_feastol then -- (weight * ub):le(primal_feastol)
+                    -- smallcontribution:add(weight * ub)
+                    smallcontribution.hi, smallcontribution.lo = pairAdd(smallcontribution.hi, smallcontribution.lo, th, tl)
                 else
                     H.vecPush(indices, reducedcost.n)
                     H.vecPush(positions, pos)
                     H.vecPush(reducedcost, HighsCDouble.new(weight))
                     H.vecPush(complementation, comp)
-                    H.vecPush(upper, ub)
+                    H.vecPush(upper, HighsCDouble.new(uhi, ulo))
                 end
             end
 
@@ -156,7 +169,9 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
 
                 H.HPresolveSort(indices, 0, indices.n, function(i1, i2)
                     -- std::make_pair(reducedcost[i1], i1) > std::make_pair(reducedcost[i2], i2)
-                    local r1, r2 = D(reducedcost[i1]), D(reducedcost[i2])
+                    -- (HighsCDouble.double(reducedcost[i]) written out: the elements are HighsCDouble)
+                    local c1, c2 = reducedcost[i1], reducedcost[i2]
+                    local r1, r2 = c1.hi + c1.lo, c2.hi + c2.lo
                     if r2 < r1 then return true end
                     if r1 < r2 then return false end
                     return i2 < i1
@@ -169,12 +184,20 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
                 for i = indices.n, 1, -1 do
                     if i % 32 == 0 then H.tick() end -- (the port's yield point)
                     local index = indices[i - 1]
-                    local delta = upper[index] * reducedcost[index]
+                    -- delta = upper[index] * reducedcost[index], on pairs
+                    local u, r = upper[index], reducedcost[index]
+                    local dhi, dlo = pairTimes(u.hi, u.lo, r.hi, r.lo)
 
-                    if upper[index]:le(1000.0) and reducedcost[index]:gt(smallVal) and (lambda - delta):le(smallVal) then
+                    -- upper[index]:le(1000.0) and reducedcost[index]:gt(smallVal) and (lambda - delta):le(smallVal)
+                    local inCover = false
+                    if u.hi + u.lo <= 1000.0 and r.hi + r.lo > smallVal then
+                        local h, l = pairMinus(lambda.hi, lambda.lo, dhi, dlo)
+                        inCover = h + l <= smallVal
+                    end
+                    if inCover then
                         H.vecPush(cover, index)
                     else
-                        lambda:sub(delta)
+                        lambda.hi, lambda.lo = pairSub(lambda.hi, lambda.lo, dhi, dlo) -- lambda:sub(delta)
                     end
                 end
 

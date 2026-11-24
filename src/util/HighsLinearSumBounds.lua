@@ -23,6 +23,10 @@
 local H = LibILP.highs
 
 local HighsCDouble = H.HighsCDouble
+local pairTimesNum, pairAdd = HighsCDouble.pairTimesNum, HighsCDouble.pairAdd
+local pairPlusNum, pairPlus = HighsCDouble.pairPlusNum, HighsCDouble.pairPlus
+local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
+local type = type
 local kHighsInf = H.kHighsInf or math.huge
 local math_abs = math.abs
 local stdmax, stdmin = H.stdmax, H.stdmin
@@ -129,34 +133,83 @@ end
 ---@return integer numInfs
 local function update(numInfs, activity, direction, bound, coefficient)
     if math_abs(bound) ~= kHighsInf then
-        activity:add(direction * HighsCDouble.new(bound) * coefficient)
+        -- activity:add(direction * HighsCDouble.new(bound) * coefficient) on pairs:
+        -- direction * CD(bound) is times(CD(bound), direction), then times(., coefficient)
+        -- (direction is 1 or -1, coefficient a double: every caller has compared it with 0)
+        -- written out: hi, lo = pairTimesNum(bound, 0.0, direction)
+        local v = direction
+        local hi = bound * v
+        local s = factor * bound
+        local a1 = s - (s - bound)
+        local a2 = bound - a1
+        s = factor * v
+        local b1 = s - (s - v)
+        local b2 = v - b1
+        local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        local c = 0.0 * v
+        local x = c + hi
+        local z = x - c
+        local ahi, alo = x, lo + ((c - (x - z)) + (hi - z))
+        -- hi, lo = pairTimesNum(ahi, alo, coefficient)
+        v = coefficient
+        hi = ahi * v
+        s = factor * ahi
+        a1 = s - (s - ahi)
+        a2 = ahi - a1
+        s = factor * v
+        b1 = s - (s - v)
+        b2 = v - b1
+        lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        c = alo * v
+        x = c + hi
+        z = x - c
+        hi, lo = x, lo + ((c - (x - z)) + (hi - z))
+        -- activity.hi, activity.lo = pairAdd(activity.hi, activity.lo, hi, lo)
+        local h0 = activity.hi
+        x = hi + h0
+        z = x - hi
+        activity.hi, activity.lo = x, (activity.lo + ((hi - (x - z)) + (h0 - z))) + lo
     else
         numInfs = numInfs + direction
     end
     return numInfs
 end
 
+-- update with the activity as two numbers: returns numInfs, hi, lo
+local function updatePair(numInfs, hi, lo, direction, bound, coefficient)
+    if math_abs(bound) ~= kHighsInf then
+        local h, l = pairTimesNum(bound, 0.0, direction)
+        h, l = pairTimesNum(h, l, coefficient)
+        hi, lo = pairAdd(hi, lo, h, l)
+    else
+        numInfs = numInfs + direction
+    end
+    return numInfs, hi, lo
+end
+
 -- void update(HighsInt& numInfs, HighsCDouble& activity, double oldBound,
---             double newBound, double coefficient) const: returns numInfs
-local function updateBound(numInfs, activity, oldBound, newBound, coefficient)
-    if oldBound == newBound then return numInfs end
-    numInfs = update(numInfs, activity, -1, oldBound, coefficient)
-    numInfs = update(numInfs, activity, 1, newBound, coefficient)
-    return numInfs
+--             double newBound, double coefficient) const: returns numInfs, hi, lo
+-- (the activity as two numbers)
+local function updateBoundPair(numInfs, hi, lo, oldBound, newBound, coefficient)
+    if oldBound == newBound then return numInfs, hi, lo end
+    numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, oldBound, coefficient)
+    numInfs, hi, lo = updatePair(numInfs, hi, lo, 1, newBound, coefficient)
+    return numInfs, hi, lo
 end
 
 -- void residual(HighsInt& numInfs, HighsCDouble& activity, double varBound,
 --               double coefficient, HighsInt boundVar = -1, double boundVarCoefficient = kHighsInf,
 --               double oldBoundVarBound = kHighsInf, double newBoundVarBound = kHighsInf) const
-local function residual(numInfs, activity, varBound, coefficient, boundVar, boundVarCoefficient, oldBoundVarBound,
-                        newBoundVarBound)
+-- (the activity as two numbers: returns numInfs, hi, lo)
+local function residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient, oldBoundVarBound,
+                            newBoundVarBound)
     -- remove contribution of 'var'
-    numInfs = update(numInfs, activity, -1, varBound, coefficient)
+    numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, varBound, coefficient)
     -- update contribution of 'boundVar'
     if boundVar ~= -1 then
-        numInfs = updateBound(numInfs, activity, oldBoundVarBound, newBoundVarBound, boundVarCoefficient)
+        numInfs, hi, lo = updateBoundPair(numInfs, hi, lo, oldBoundVarBound, newBoundVarBound, boundVarCoefficient)
     end
-    return numInfs
+    return numInfs, hi, lo
 end
 
 local function handleVarUpper(self, sum, coefficient, myVarUpper, direction)
@@ -267,17 +320,18 @@ function HighsLinearSumBounds:getResidualSumLower(sum, var, coefficient, boundVa
     if boundVar == nil then boundVar = -1 end
     if boundVarCoefficient == nil then boundVarCoefficient = -kHighsInf end
     if boundVarValue == nil then boundVarValue = -kHighsInf end
-    local activity = HighsCDouble.new(self.sumLower[sum])
+    local s = self.sumLower[sum]
+    local hi, lo = s.hi, s.lo -- activity = HighsCDouble.new(self.sumLower[sum])
     local numInfs = self.numInfSumLower[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
         if boundVarCoefficient > 0 then oldBoundVarBound = self:getImplVarLower(sum, boundVar)
         else oldBoundVarBound = self:getImplVarUpper(sum, boundVar) end
     end
-    numInfs = residual(numInfs, activity,
+    numInfs, hi, lo = residualPair(numInfs, hi, lo,
         (coefficient > 0 and self:getImplVarLower(sum, var) or self:getImplVarUpper(sum, var)),
         coefficient, boundVar, boundVarCoefficient, oldBoundVarBound, boundVarValue)
-    if numInfs == 0 then return activity:double() end
+    if numInfs == 0 then return hi + lo end
     return -kHighsInf
 end
 
@@ -285,17 +339,18 @@ function HighsLinearSumBounds:getResidualSumUpper(sum, var, coefficient, boundVa
     if boundVar == nil then boundVar = -1 end
     if boundVarCoefficient == nil then boundVarCoefficient = -kHighsInf end
     if boundVarValue == nil then boundVarValue = -kHighsInf end
-    local activity = HighsCDouble.new(self.sumUpper[sum])
+    local s = self.sumUpper[sum]
+    local hi, lo = s.hi, s.lo -- activity = HighsCDouble.new(self.sumUpper[sum])
     local numInfs = self.numInfSumUpper[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
         if boundVarCoefficient < 0 then oldBoundVarBound = self:getImplVarLower(sum, boundVar)
         else oldBoundVarBound = self:getImplVarUpper(sum, boundVar) end
     end
-    numInfs = residual(numInfs, activity,
+    numInfs, hi, lo = residualPair(numInfs, hi, lo,
         (coefficient < 0 and self:getImplVarLower(sum, var) or self:getImplVarUpper(sum, var)),
         coefficient, boundVar, boundVarCoefficient, oldBoundVarBound, boundVarValue)
-    if numInfs == 0 then return activity:double() end
+    if numInfs == 0 then return hi + lo end
     return kHighsInf
 end
 
@@ -305,7 +360,8 @@ function HighsLinearSumBounds:getResidualSumLowerOrig(sum, var, coefficient, bou
     if boundVarCoefficient == nil then boundVarCoefficient = -kHighsInf end
     if boundVarValue == nil then boundVarValue = -kHighsInf end
     local varLower, varUpper = self.varLower, self.varUpper
-    local activity = HighsCDouble.new(self.sumLowerOrig[sum])
+    local s = self.sumLowerOrig[sum]
+    local hi, lo = s.hi, s.lo -- activity = HighsCDouble.new(self.sumLowerOrig[sum])
     local numInfs = self.numInfSumLowerOrig[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
@@ -314,9 +370,9 @@ function HighsLinearSumBounds:getResidualSumLowerOrig(sum, var, coefficient, bou
     end
     local varBound
     if coefficient > 0 then varBound = varLower[var] else varBound = varUpper[var] end
-    numInfs = residual(numInfs, activity, varBound, coefficient, boundVar, boundVarCoefficient, oldBoundVarBound,
-        boundVarValue)
-    if numInfs == 0 then return activity:double() end
+    numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+        oldBoundVarBound, boundVarValue)
+    if numInfs == 0 then return hi + lo end
     return -kHighsInf
 end
 
@@ -326,7 +382,8 @@ function HighsLinearSumBounds:getResidualSumUpperOrig(sum, var, coefficient, bou
     if boundVarCoefficient == nil then boundVarCoefficient = -kHighsInf end
     if boundVarValue == nil then boundVarValue = -kHighsInf end
     local varLower, varUpper = self.varLower, self.varUpper
-    local activity = HighsCDouble.new(self.sumUpperOrig[sum])
+    local s = self.sumUpperOrig[sum]
+    local hi, lo = s.hi, s.lo -- activity = HighsCDouble.new(self.sumUpperOrig[sum])
     local numInfs = self.numInfSumUpperOrig[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
@@ -335,30 +392,41 @@ function HighsLinearSumBounds:getResidualSumUpperOrig(sum, var, coefficient, bou
     end
     local varBound
     if coefficient < 0 then varBound = varLower[var] else varBound = varUpper[var] end
-    numInfs = residual(numInfs, activity, varBound, coefficient, boundVar, boundVarCoefficient, oldBoundVarBound,
-        boundVarValue)
-    if numInfs == 0 then return activity:double() end
+    numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+        oldBoundVarBound, boundVarValue)
+    if numInfs == 0 then return hi + lo end
     return kHighsInf
+end
+
+-- (s + offset):double(), s a HighsCDouble, offset a number or a HighsCDouble (on pairs)
+local function plusDouble(s, offset)
+    local hi, lo
+    if type(offset) == "number" then
+        hi, lo = pairPlusNum(s.hi, s.lo, offset)
+    else
+        hi, lo = pairPlus(s.hi, s.lo, offset.hi, offset.lo)
+    end
+    return hi + lo
 end
 
 -- template <typename T = double> double getSumLowerOrig(HighsInt sum, T offset = T()) const
 function HighsLinearSumBounds:getSumLowerOrig(sum, offset)
-    if self.numInfSumLowerOrig[sum] == 0 then return (self.sumLowerOrig[sum] + (offset or 0.0)):double() end
+    if self.numInfSumLowerOrig[sum] == 0 then return plusDouble(self.sumLowerOrig[sum], offset or 0.0) end
     return -kHighsInf
 end
 
 function HighsLinearSumBounds:getSumUpperOrig(sum, offset)
-    if self.numInfSumUpperOrig[sum] == 0 then return (self.sumUpperOrig[sum] + (offset or 0.0)):double() end
+    if self.numInfSumUpperOrig[sum] == 0 then return plusDouble(self.sumUpperOrig[sum], offset or 0.0) end
     return kHighsInf
 end
 
 function HighsLinearSumBounds:getSumLower(sum, offset)
-    if self.numInfSumLower[sum] == 0 then return (self.sumLower[sum] + (offset or 0.0)):double() end
+    if self.numInfSumLower[sum] == 0 then return plusDouble(self.sumLower[sum], offset or 0.0) end
     return -kHighsInf
 end
 
 function HighsLinearSumBounds:getSumUpper(sum, offset)
-    if self.numInfSumUpper[sum] == 0 then return (self.sumUpper[sum] + (offset or 0.0)):double() end
+    if self.numInfSumUpper[sum] == 0 then return plusDouble(self.sumUpper[sum], offset or 0.0) end
     return kHighsInf
 end
 
@@ -411,14 +479,19 @@ end
 
 function HighsLinearSumBounds:implBndsValidAfterCoefChange(sum, var, oldCoef, newCoef)
     local oldNumInfLower = self.numInfSumLower[sum]
-    local oldSumLower = HighsCDouble.new(self.sumLower[sum])
+    -- (the copies HighsCDouble oldSumLower, oldSumUpper are only compared: their double values)
+    local s = self.sumLower[sum]
+    local oldSumLower = s.hi + s.lo
     local oldNumInfUpper = self.numInfSumUpper[sum]
-    local oldSumUpper = HighsCDouble.new(self.sumUpper[sum])
+    s = self.sumUpper[sum]
+    local oldSumUpper = s.hi + s.lo
 
     if oldCoef ~= 0.0 then self:remove(sum, var, oldCoef) end
     if newCoef ~= 0.0 then self:add(sum, var, newCoef) end
 
+    local sl, su = self.sumLower[sum], self.sumUpper[sum]
+    -- (sumLower[sum]:ge(oldSumLower), sumUpper[sum]:le(oldSumUpper))
     return self.numInfSumLower[sum] <= oldNumInfLower and
-        self.sumLower[sum]:ge(oldSumLower) and
-        self.numInfSumUpper[sum] <= oldNumInfUpper and self.sumUpper[sum]:le(oldSumUpper)
+        sl.hi + sl.lo >= oldSumLower and
+        self.numInfSumUpper[sum] <= oldNumInfUpper and su.hi + su.lo <= oldSumUpper
 end

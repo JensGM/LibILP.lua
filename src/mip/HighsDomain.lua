@@ -58,6 +58,11 @@ local vec, vecPush, vecPop, vecResize, vecClear, vecAssign, vecCopy =
 local HighsCDouble = H.HighsCDouble
 local HighsDomainChange = H.HighsDomainChange
 local CD = HighsCDouble.new
+local pairAdd, pairTimesNum, pairMinus, pairMinusNum, pairNumMinus, pairPlusNum, pairDivNum, pairAbs =
+    HighsCDouble.pairAdd, HighsCDouble.pairTimesNum, HighsCDouble.pairMinus, HighsCDouble.pairMinusNum,
+    HighsCDouble.pairNumMinus, HighsCDouble.pairPlusNum, HighsCDouble.pairDivNum, HighsCDouble.pairAbs
+local pairFloor, pairCeil, pairRenormalize = HighsCDouble.pairFloor, HighsCDouble.pairCeil, HighsCDouble.pairRenormalize
+local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
@@ -151,56 +156,69 @@ local function b2n(b) return b and 1 or 0 end
 --------------------------------------------------------------------------
 -- static helpers
 --------------------------------------------------------------------------
----@param coef number
----@param lb number
----@param ub number
----@return HighsCDouble
-local function activityContributionMin(coef, lb, ub)
+-- The HighsCDouble values of these helpers and of their callers' locals are
+-- kept as two numbers hi, lo (HighsCDouble.pair*: the same operations as the
+-- operators, without a table per value); coef, val, lb, ub, the bounds and
+-- the right-hand sides are C++ doubles, Lua numbers.
+
+-- static HighsCDouble activityContributionMin(double coef, double lb, double ub):
+-- returns its hi, lo
+local function activityContributionMinPair(coef, lb, ub)
     if coef < 0 then
-        if ub == kHighsInf then return CD(-kHighsInf) end
+        if ub == kHighsInf then return -kHighsInf, 0.0 end -- CD(-kHighsInf)
 
-        return coef * CD(ub)
+        return pairTimesNum(ub, 0.0, coef) -- coef * CD(ub)
     else
-        if lb == -kHighsInf then return CD(-kHighsInf) end
+        if lb == -kHighsInf then return -kHighsInf, 0.0 end
 
-        return coef * CD(lb)
+        return pairTimesNum(lb, 0.0, coef)
     end
 end
 
----@param coef number
----@param lb number
----@param ub number
----@return HighsCDouble
-local function activityContributionMax(coef, lb, ub)
+local function activityContributionMaxPair(coef, lb, ub)
     if coef < 0 then
-        if lb == -kHighsInf then return CD(kHighsInf) end
+        if lb == -kHighsInf then return kHighsInf, 0.0 end -- CD(kHighsInf)
 
-        return coef * CD(lb)
+        return pairTimesNum(lb, 0.0, coef) -- coef * CD(lb)
     else
-        if ub == kHighsInf then return CD(kHighsInf) end
+        if ub == kHighsInf then return kHighsInf, 0.0 end
 
-        return coef * CD(ub)
+        return pairTimesNum(ub, 0.0, coef)
     end
 end
 
 -- static HighsCDouble computeDelta(double val, double oldbound, double newbound,
---                                  double inf, HighsInt& numinfs): returns delta, numinfs
----@param val number
----@param oldbound number
----@param newbound number
----@param inf number
----@return HighsCDouble
----@return integer numinfs
-local function computeDelta(val, oldbound, newbound, inf, numinfs)
+--                                  double inf, HighsInt& numinfs): returns delta's hi, lo and numinfs
+local function computeDeltaPair(val, oldbound, newbound, inf, numinfs)
+    local hi, lo
     if oldbound == inf then
         numinfs = numinfs - 1
-        return CD(newbound) * val, numinfs
+        hi, lo = pairTimesNum(newbound, 0.0, val) -- CD(newbound) * val
     elseif newbound == inf then
         numinfs = numinfs + 1
-        return CD(-oldbound) * val, numinfs
+        hi, lo = pairTimesNum(-oldbound, 0.0, val) -- CD(-oldbound) * val
     else
-        return (CD(newbound) - CD(oldbound)) * val, numinfs
+        -- (CD(newbound) - CD(oldbound)) * val, written out:
+        -- hi, lo = pairMinus(newbound, 0.0, oldbound, 0.0)
+        local b = -oldbound
+        local x = newbound + b
+        local z = x - newbound
+        local ahi, alo = x, ((newbound - (x - z)) + (b - z)) + 0.0 - 0.0
+        -- hi, lo = pairTimesNum(ahi, alo, val)
+        hi = ahi * val
+        local s = factor * ahi
+        local a1 = s - (s - ahi)
+        local a2 = ahi - a1
+        s = factor * val
+        local b1 = s - (s - val)
+        local b2 = val - b1
+        lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        local c = alo * val
+        x = c + hi
+        z = x - c
+        hi, lo = x, lo + ((c - (x - z)) + (hi - z))
     end
+    return hi, lo, numinfs
 end
 
 local function boundRange(upper_bound, lower_bound, tolerance, var_type)
@@ -813,16 +831,23 @@ function CutpoolPropagation:updateActivityLbChange(col, oldbound, newbound, thre
 
     if not infeasdomain then
         matrix:forEachPositiveColumnEntry(col, function(row, val)
-            local deltamin
-            deltamin, activitycutsinf_[row] = computeDelta(val, oldbound, newbound, -kHighsInf, activitycutsinf_[row])
-            activitycuts_[row]:add(deltamin)
+            local dhi, dlo
+            dhi, dlo, activitycutsinf_[row] = computeDeltaPair(val, oldbound, newbound, -kHighsInf, activitycutsinf_[row])
+            local act = activitycuts_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitycuts_[row]:add(deltamin)
 
-            if deltamin:le(0) then
+            if dhi + dlo <= 0 then -- deltamin:le(0)
                 capacityThreshold_[row] = domain:updateThresholdLbChange(col, newbound, val, capacityThreshold_[row])
                 return true
             end
 
-            if activitycutsinf_[row] == 0 and (activitycuts_[row] - self.cutpool:getRhs()[row]):gt(domain:feastol()) then
+            -- activitycutsinf_[row] == 0 and (activitycuts_[row] - rhs[row]):gt(domain:feastol())
+            local cutInfeasible = false
+            if activitycutsinf_[row] == 0 then
+                local h, l = pairMinusNum(act.hi, act.lo, self.cutpool:getRhs()[row])
+                cutInfeasible = h + l > domain:feastol()
+            end
+            if cutInfeasible then
                 domain.mipsolver.mipdata_.debugSolution:nodePruned(domain)
                 domain.infeasible_ = true
                 domain.infeasible_pos = domain.domchgstack_.n
@@ -839,9 +864,10 @@ function CutpoolPropagation:updateActivityLbChange(col, oldbound, newbound, thre
     if domain.infeasible_ then
         oldbound, newbound = newbound, oldbound
         matrix:forEachPositiveColumnEntry(col, function(row, val)
-            local delta
-            delta, activitycutsinf_[row] = computeDelta(val, oldbound, newbound, -kHighsInf, activitycutsinf_[row])
-            activitycuts_[row]:add(delta)
+            local dhi, dlo
+            dhi, dlo, activitycutsinf_[row] = computeDeltaPair(val, oldbound, newbound, -kHighsInf, activitycutsinf_[row])
+            local act = activitycuts_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitycuts_[row]:add(delta)
 
             if domain.infeasible_reason.index == row and domain.infeasible_reason.type == self.cutpoolindex then
                 return false
@@ -870,17 +896,24 @@ function CutpoolPropagation:updateActivityUbChange(col, oldbound, newbound, thre
 
     if not infeasdomain then
         matrix:forEachNegativeColumnEntry(col, function(row, val)
-            local deltamin
-            deltamin, activitycutsinf_[row] = computeDelta(val, oldbound, newbound, kHighsInf, activitycutsinf_[row])
+            local dhi, dlo
+            dhi, dlo, activitycutsinf_[row] = computeDeltaPair(val, oldbound, newbound, kHighsInf, activitycutsinf_[row])
 
-            activitycuts_[row]:add(deltamin)
+            local act = activitycuts_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitycuts_[row]:add(deltamin)
 
-            if deltamin:le(0) then
+            if dhi + dlo <= 0 then -- deltamin:le(0)
                 capacityThreshold_[row] = domain:updateThresholdUbChange(col, newbound, val, capacityThreshold_[row])
                 return true
             end
 
-            if activitycutsinf_[row] == 0 and (activitycuts_[row] - self.cutpool:getRhs()[row]):gt(domain:feastol()) then
+            -- activitycutsinf_[row] == 0 and (activitycuts_[row] - rhs[row]):gt(domain:feastol())
+            local cutInfeasible = false
+            if activitycutsinf_[row] == 0 then
+                local h, l = pairMinusNum(act.hi, act.lo, self.cutpool:getRhs()[row])
+                cutInfeasible = h + l > domain:feastol()
+            end
+            if cutInfeasible then
                 domain.mipsolver.mipdata_.debugSolution:nodePruned(domain)
                 domain.infeasible_ = true
                 domain.infeasible_pos = domain.domchgstack_.n
@@ -897,9 +930,10 @@ function CutpoolPropagation:updateActivityUbChange(col, oldbound, newbound, thre
     if domain.infeasible_ then
         oldbound, newbound = newbound, oldbound
         matrix:forEachNegativeColumnEntry(col, function(row, val)
-            local delta
-            delta, activitycutsinf_[row] = computeDelta(val, oldbound, newbound, kHighsInf, activitycutsinf_[row])
-            activitycuts_[row]:add(delta)
+            local dhi, dlo
+            dhi, dlo, activitycutsinf_[row] = computeDeltaPair(val, oldbound, newbound, kHighsInf, activitycutsinf_[row])
+            local act = activitycuts_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitycuts_[row]:add(delta)
 
             if domain.infeasible_reason.index == row and domain.infeasible_reason.type == self.cutpoolindex then
                 return false
@@ -2017,7 +2051,7 @@ end
 --                         const double* ARvalue, HighsInt& ninfmin, HighsCDouble& activitymin) const
 -- returns ninfmin, activitymin
 function HighsDomain:computeMinActivity(start, end_, ARindex, ARvalue)
-    local activitymin = CD(0.0)
+    local ahi, alo = 0.0, 0.0 -- activitymin = CD(0.0)
     local ninfmin = 0
     if self.infeasible_ then
         for j = start, end_ - 1 do
@@ -2026,12 +2060,12 @@ function HighsDomain:computeMinActivity(start, end_, ARindex, ARvalue)
 
             local lb = self:getColLowerPos(col, self.infeasible_pos - 1)
             local ub = self:getColUpperPos(col, self.infeasible_pos - 1)
-            local contributionmin = activityContributionMin(val, lb, ub)
+            local chi, clo = activityContributionMinPair(val, lb, ub)
 
-            if contributionmin:eq(-kHighsInf) then
+            if chi + clo == -kHighsInf then -- contributionmin:eq(-kHighsInf)
                 ninfmin = ninfmin + 1
             else
-                activitymin:add(contributionmin)
+                ahi, alo = pairAdd(ahi, alo, chi, clo) -- activitymin:add(contributionmin)
             end
         end
     else
@@ -2040,22 +2074,22 @@ function HighsDomain:computeMinActivity(start, end_, ARindex, ARvalue)
             local col = ARindex[j]
             local val = ARvalue[j]
 
-            local contributionmin = activityContributionMin(val, col_lower_[col], col_upper_[col])
+            local chi, clo = activityContributionMinPair(val, col_lower_[col], col_upper_[col])
 
-            if contributionmin:eq(-kHighsInf) then
+            if chi + clo == -kHighsInf then
                 ninfmin = ninfmin + 1
             else
-                activitymin:add(contributionmin)
+                ahi, alo = pairAdd(ahi, alo, chi, clo)
             end
         end
     end
-    activitymin:renormalize()
-    return ninfmin, activitymin
+    ahi, alo = pairRenormalize(ahi, alo) -- activitymin:renormalize()
+    return ninfmin, CD(ahi, alo)
 end
 
 -- returns ninfmax, activitymax
 function HighsDomain:computeMaxActivity(start, end_, ARindex, ARvalue)
-    local activitymax = CD(0.0)
+    local ahi, alo = 0.0, 0.0 -- activitymax = CD(0.0)
     local ninfmax = 0
     if self.infeasible_ then
         for j = start, end_ - 1 do
@@ -2064,12 +2098,12 @@ function HighsDomain:computeMaxActivity(start, end_, ARindex, ARvalue)
 
             local lb = self:getColLowerPos(col, self.infeasible_pos - 1)
             local ub = self:getColUpperPos(col, self.infeasible_pos - 1)
-            local contributionmin = activityContributionMax(val, lb, ub)
+            local chi, clo = activityContributionMaxPair(val, lb, ub)
 
-            if contributionmin:eq(kHighsInf) then
+            if chi + clo == kHighsInf then -- contributionmin:eq(kHighsInf)
                 ninfmax = ninfmax + 1
             else
-                activitymax:add(contributionmin)
+                ahi, alo = pairAdd(ahi, alo, chi, clo) -- activitymax:add(contributionmin)
             end
         end
     else
@@ -2078,38 +2112,47 @@ function HighsDomain:computeMaxActivity(start, end_, ARindex, ARvalue)
             local col = ARindex[j]
             local val = ARvalue[j]
 
-            local contributionmin = activityContributionMax(val, col_lower_[col], col_upper_[col])
+            local chi, clo = activityContributionMaxPair(val, col_lower_[col], col_upper_[col])
 
-            if contributionmin:eq(kHighsInf) then
+            if chi + clo == kHighsInf then
                 ninfmax = ninfmax + 1
             else
-                activitymax:add(contributionmin)
+                ahi, alo = pairAdd(ahi, alo, chi, clo)
             end
         end
     end
-    activitymax:renormalize()
-    return ninfmax, activitymax
+    ahi, alo = pairRenormalize(ahi, alo) -- activitymax:renormalize()
+    return ninfmax, CD(ahi, alo)
 end
 
 -- double adjustedUb(HighsInt col, HighsCDouble boundVal, bool& accept) const: returns bound, accept
-function HighsDomain:adjustedUb(col, boundVal)
+-- (adjustedUbPair takes boundVal as bhi, blo)
+local function adjustedUbPair(self, col, bhi, blo)
     local bound
     local accept
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
 
     if self.mipsolver:isColIntegral(col) then
-        bound = HighsCDouble.floor(boundVal + self:feastol()):double()
+        -- HighsCDouble.floor(boundVal + self:feastol()):double()
+        local h, l = pairFloor(pairPlusNum(bhi, blo, self:feastol()))
+        bound = h + l
         accept = bound < col_upper_[col] and col_upper_[col] - bound > 1000.0 * self:feastol() * math_abs(bound)
     else
         -- With an infinite bound (or boundVal) C++'s HighsCDouble difference
         -- is a NaN or an infinity and `<= epsilon` is false; that case is
         -- taken first, so that no NaN is compared (the game's Lua compares a
         -- NaN as true).
-        if H.isfinite(col_lower_[col]) and H.isfinite(boundVal:double()) and
-            HighsCDouble.abs(boundVal - col_lower_[col]):le(self:epsilon()) then
+        -- (H.isfinite(col_lower_[col]) and H.isfinite(boundVal:double()) and
+        -- HighsCDouble.abs(boundVal - col_lower_[col]):le(self:epsilon()))
+        local near = false
+        if H.isfinite(col_lower_[col]) and H.isfinite(bhi + blo) then
+            local h, l = pairAbs(pairMinusNum(bhi, blo, col_lower_[col]))
+            near = h + l <= self:epsilon()
+        end
+        if near then
             bound = col_lower_[col]
         else
-            bound = boundVal:double()
+            bound = bhi + blo
         end
         if col_upper_[col] == kHighsInf then
             accept = true
@@ -2129,22 +2172,32 @@ function HighsDomain:adjustedUb(col, boundVal)
     return bound, accept
 end
 
+function HighsDomain:adjustedUb(col, boundVal) return adjustedUbPair(self, col, boundVal.hi, boundVal.lo) end
+
 -- double adjustedLb(HighsInt col, HighsCDouble boundVal, bool& accept) const: returns bound, accept
-function HighsDomain:adjustedLb(col, boundVal)
+local function adjustedLbPair(self, col, bhi, blo)
     local bound
     local accept
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
 
     if self.mipsolver:isColIntegral(col) then
-        bound = HighsCDouble.ceil(boundVal - self:feastol()):double()
+        -- HighsCDouble.ceil(boundVal - self:feastol()):double()
+        local h, l = pairCeil(pairMinusNum(bhi, blo, self:feastol()))
+        bound = h + l
         accept = bound > col_lower_[col] and bound - col_lower_[col] > 1000.0 * self:feastol() * math_abs(bound)
     else
         -- (an infinite bound: as in adjustedUb, decided without a NaN)
-        if H.isfinite(col_upper_[col]) and H.isfinite(boundVal:double()) and
-            HighsCDouble.abs(col_upper_[col] - boundVal):le(self:epsilon()) then
+        -- (H.isfinite(col_upper_[col]) and H.isfinite(boundVal:double()) and
+        -- HighsCDouble.abs(col_upper_[col] - boundVal):le(self:epsilon()))
+        local near = false
+        if H.isfinite(col_upper_[col]) and H.isfinite(bhi + blo) then
+            local h, l = pairAbs(pairNumMinus(col_upper_[col], bhi, blo))
+            near = h + l <= self:epsilon()
+        end
+        if near then
             bound = col_upper_[col]
         else
-            bound = boundVal:double()
+            bound = bhi + blo
         end
         if col_lower_[col] == -kHighsInf then
             accept = true
@@ -2163,6 +2216,8 @@ function HighsDomain:adjustedLb(col, boundVal)
 
     return bound, accept
 end
+
+function HighsDomain:adjustedLb(col, boundVal) return adjustedLbPair(self, col, boundVal.hi, boundVal.lo) end
 
 -- HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
 --                            double Rupper, const HighsCDouble& minactivity, HighsInt ninfmin,
@@ -2186,30 +2241,35 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
         local col = Rindex[Roffset + i]
         ---@type number
         local val = Rvalue[Roffset + i]
-        local minresact
-        local actcontribution = activityContributionMin(val, col_lower_[col], col_upper_[col])
+        local rhi, rlo -- minresact
+        local chi, clo = activityContributionMinPair(val, col_lower_[col], col_upper_[col])
         local skip = false
         if ninfmin == 1 then
-            if actcontribution:ne(-kHighsInf) then
+            if chi + clo ~= -kHighsInf then -- actcontribution:ne(-kHighsInf)
                 skip = true -- continue
             else
-                minresact = minactivity
+                rhi, rlo = minactivity.hi, minactivity.lo
             end
         else
-            minresact = minactivity - actcontribution
+            rhi, rlo = pairMinus(minactivity.hi, minactivity.lo, chi, clo)
         end
 
         if not skip then
-            local boundVal = (Rupper - minresact) / val
-            if not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol()) then
+            -- boundVal = (Rupper - minresact) / val
+            local bhi, blo = pairNumMinus(Rupper, rhi, rlo)
+            bhi, blo = pairDivNum(bhi, blo, val)
+            -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
+            local ahi, alo = pairAbs(bhi, blo)
+            ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
+            if not (ahi + alo > self:feastol()) then
                 if val > 0 then
-                    local bound, accept = self:adjustedUb(col, boundVal)
+                    local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
                         boundchgs[boundchgsOffset + numchgs] = newDomchg(bound, col, kUpper)
                         numchgs = numchgs + 1
                     end
                 else
-                    local bound, accept = self:adjustedLb(col, boundVal)
+                    local bound, accept = adjustedLbPair(self, col, bhi, blo)
                     if accept then
                         boundchgs[boundchgsOffset + numchgs] = newDomchg(bound, col, kLower)
                         numchgs = numchgs + 1
@@ -2240,30 +2300,35 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
         local col = Rindex[Roffset + i]
         ---@type number
         local val = Rvalue[Roffset + i]
-        local maxresact
-        local actcontribution = activityContributionMax(val, col_lower_[col], col_upper_[col])
+        local rhi, rlo -- maxresact
+        local chi, clo = activityContributionMaxPair(val, col_lower_[col], col_upper_[col])
         local skip = false
         if ninfmax == 1 then
-            if actcontribution:ne(kHighsInf) then
+            if chi + clo ~= kHighsInf then -- actcontribution:ne(kHighsInf)
                 skip = true -- continue
             else
-                maxresact = maxactivity
+                rhi, rlo = maxactivity.hi, maxactivity.lo
             end
         else
-            maxresact = maxactivity - actcontribution
+            rhi, rlo = pairMinus(maxactivity.hi, maxactivity.lo, chi, clo)
         end
 
         if not skip then
-            local boundVal = (Rlower - maxresact) / val
-            if not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol()) then
+            -- boundVal = (Rlower - maxresact) / val
+            local bhi, blo = pairNumMinus(Rlower, rhi, rlo)
+            bhi, blo = pairDivNum(bhi, blo, val)
+            -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
+            local ahi, alo = pairAbs(bhi, blo)
+            ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
+            if not (ahi + alo > self:feastol()) then
                 if val < 0 then
-                    local bound, accept = self:adjustedUb(col, boundVal)
+                    local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
                         boundchgs[boundchgsOffset + numchgs] = newDomchg(bound, col, kUpper)
                         numchgs = numchgs + 1
                     end
                 else
-                    local bound, accept = self:adjustedLb(col, boundVal)
+                    local bound, accept = adjustedLbPair(self, col, bhi, blo)
                     if accept then
                         boundchgs[boundchgsOffset + numchgs] = newDomchg(bound, col, kLower)
                         numchgs = numchgs + 1
@@ -2323,9 +2388,10 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
         if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local row = a_index[i]
         if a_value[i] > 0 then
-            local deltamin
-            deltamin, activitymininf_[row] = computeDelta(a_value[i], oldbound, newbound, -kHighsInf, activitymininf_[row])
-            activitymin_[row]:add(deltamin)
+            local dhi, dlo -- deltamin
+            dhi, dlo, activitymininf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, -kHighsInf, activitymininf_[row])
+            local act = activitymin_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(deltamin)
 
             if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] ~= -kHighsInf and mip.row_upper_[row] == kHighsInf then
@@ -2334,7 +2400,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
 
             if trackRedundancy then dualFixProbingPropagation:updateLhsRedundant(row) end
 
-            if deltamin:le(0) then
+            if dhi + dlo <= 0 then -- deltamin:le(0)
                 capacityThreshold_[row] = self:updateThresholdLbChange(col, newbound, a_value[i], capacityThreshold_[row])
             else
                 if self:isRowUpperInfeasible(row) then
@@ -2351,9 +2417,10 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
                 end
             end
         else
-            local deltamax
-            deltamax, activitymaxinf_[row] = computeDelta(a_value[i], oldbound, newbound, -kHighsInf, activitymaxinf_[row])
-            activitymax_[row]:add(deltamax)
+            local dhi, dlo -- deltamax
+            dhi, dlo, activitymaxinf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, -kHighsInf, activitymaxinf_[row])
+            local act = activitymax_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(deltamax)
 
             if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] == -kHighsInf and mip.row_upper_[row] ~= kHighsInf then
@@ -2362,7 +2429,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
 
             if trackRedundancy then dualFixProbingPropagation:updateRhsRedundant(row) end
 
-            if deltamax:ge(0) then
+            if dhi + dlo >= 0 then -- deltamax:ge(0)
                 capacityThreshold_[row] = self:updateThresholdLbChange(col, newbound, a_value[i], capacityThreshold_[row])
             else
                 if self:isRowLowerInfeasible(row) then
@@ -2405,13 +2472,15 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
         oldbound, newbound = newbound, oldbound
         for i = start, end_ - 1 do
             local row = a_index[i]
-            local delta
+            local dhi, dlo -- delta
             if a_value[i] > 0 then
-                delta, activitymininf_[row] = computeDelta(a_value[i], oldbound, newbound, -kHighsInf, activitymininf_[row])
-                activitymin_[row]:add(delta)
+                dhi, dlo, activitymininf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, -kHighsInf, activitymininf_[row])
+                local act = activitymin_[row]
+                act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(delta)
             else
-                delta, activitymaxinf_[row] = computeDelta(a_value[i], oldbound, newbound, -kHighsInf, activitymaxinf_[row])
-                activitymax_[row]:add(delta)
+                dhi, dlo, activitymaxinf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, -kHighsInf, activitymaxinf_[row])
+                local act = activitymax_[row]
+                act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(delta)
             end
         end
 
@@ -2448,9 +2517,10 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
         if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local row = a_index[i]
         if a_value[i] > 0 then
-            local deltamax
-            deltamax, activitymaxinf_[row] = computeDelta(a_value[i], oldbound, newbound, kHighsInf, activitymaxinf_[row])
-            activitymax_[row]:add(deltamax)
+            local dhi, dlo -- deltamax
+            dhi, dlo, activitymaxinf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, kHighsInf, activitymaxinf_[row])
+            local act = activitymax_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(deltamax)
 
             if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] == -kHighsInf and mip.row_upper_[row] ~= kHighsInf then
@@ -2459,7 +2529,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
 
             if trackRedundancy then dualFixProbingPropagation:updateRhsRedundant(row) end
 
-            if deltamax:ge(0) then
+            if dhi + dlo >= 0 then -- deltamax:ge(0)
                 capacityThreshold_[row] = self:updateThresholdUbChange(col, newbound, a_value[i], capacityThreshold_[row])
             else
                 if self:isRowLowerInfeasible(row) then
@@ -2476,9 +2546,10 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
                 end
             end
         else
-            local deltamin
-            deltamin, activitymininf_[row] = computeDelta(a_value[i], oldbound, newbound, kHighsInf, activitymininf_[row])
-            activitymin_[row]:add(deltamin)
+            local dhi, dlo -- deltamin
+            dhi, dlo, activitymininf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, kHighsInf, activitymininf_[row])
+            local act = activitymin_[row]
+            act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(deltamin)
 
             if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] ~= -kHighsInf and mip.row_upper_[row] == kHighsInf then
@@ -2487,7 +2558,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
 
             if trackRedundancy then dualFixProbingPropagation:updateLhsRedundant(row) end
 
-            if deltamin:le(0) then
+            if dhi + dlo <= 0 then -- deltamin:le(0)
                 capacityThreshold_[row] = self:updateThresholdUbChange(col, newbound, a_value[i], capacityThreshold_[row])
             else
                 if self:isRowUpperInfeasible(row) then
@@ -2530,13 +2601,15 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
         oldbound, newbound = newbound, oldbound
         for i = start, end_ - 1 do
             local row = a_index[i]
-            local delta
+            local dhi, dlo -- delta
             if a_value[i] > 0 then
-                delta, activitymaxinf_[row] = computeDelta(a_value[i], oldbound, newbound, kHighsInf, activitymaxinf_[row])
-                activitymax_[row]:add(delta)
+                dhi, dlo, activitymaxinf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, kHighsInf, activitymaxinf_[row])
+                local act = activitymax_[row]
+                act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(delta)
             else
-                delta, activitymininf_[row] = computeDelta(a_value[i], oldbound, newbound, kHighsInf, activitymininf_[row])
-                activitymin_[row]:add(delta)
+                dhi, dlo, activitymininf_[row] = computeDeltaPair(a_value[i], oldbound, newbound, kHighsInf, activitymininf_[row])
+                local act = activitymin_[row]
+                act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(delta)
             end
         end
 
@@ -2608,12 +2681,29 @@ end
 function HighsDomain:markPropagate(row)
     if not self.propagateflags_[row] then
         local mipsolver = self.mipsolver
-        local proplower = not self:isRowLowerRedundant(row) and
-            (self.activitymaxinf_[row] == 1 or
-                (self.activitymax_[row] - mipsolver:rowLower(row)):le(self.capacityThreshold_[row]))
-        local propupper = not self:isRowUpperRedundant(row) and
-            (self.activitymininf_[row] == 1 or
-                (mipsolver:rowUpper(row) - self.activitymin_[row]):le(self.capacityThreshold_[row]))
+        -- not redundant and (activitymaxinf_ == 1 or (activitymax_ - rowLower):le(capacityThreshold_)),
+        -- the difference on pairs
+        local proplower = false
+        if not self:isRowLowerRedundant(row) then
+            if self.activitymaxinf_[row] == 1 then
+                proplower = true
+            else
+                local act = self.activitymax_[row]
+                local hi, lo = pairMinusNum(act.hi, act.lo, mipsolver:rowLower(row))
+                proplower = hi + lo <= self.capacityThreshold_[row]
+            end
+        end
+        -- not redundant and (activitymininf_ == 1 or (rowUpper - activitymin_):le(capacityThreshold_))
+        local propupper = false
+        if not self:isRowUpperRedundant(row) then
+            if self.activitymininf_[row] == 1 then
+                propupper = true
+            else
+                local act = self.activitymin_[row]
+                local hi, lo = pairNumMinus(mipsolver:rowUpper(row), act.hi, act.lo)
+                propupper = hi + lo <= self.capacityThreshold_[row]
+            end
+        end
 
         if proplower or propupper then
             vecPush(self.propagateinds_, row)
@@ -3549,28 +3639,44 @@ end
 -- precision before comparing with the tolerance, since comparing a
 -- HighsCDouble with a double rounds it first; this keeps the redundancy and
 -- infeasibility checks consistent at the tolerance boundary
+-- (the differences on pairs: rowLower - activity is pairNumMinus, activity -
+-- rowUpper is pairMinusNum; the same short-circuit order of the tests)
 function HighsDomain:isRowLowerRedundant(row)
     local mipsolver = self.mipsolver
-    return mipsolver:rowLower(row) == -kHighsInf or
-        (self.activitymininf_[row] == 0 and (mipsolver:rowLower(row) - self.activitymin_[row]):le(self:feastol()))
+    if mipsolver:rowLower(row) == -kHighsInf then return true end
+    if self.activitymininf_[row] ~= 0 then return false end
+    -- (mipsolver:rowLower(row) - self.activitymin_[row]):le(self:feastol())
+    local act = self.activitymin_[row]
+    local hi, lo = pairNumMinus(mipsolver:rowLower(row), act.hi, act.lo)
+    return hi + lo <= self:feastol()
 end
 
 function HighsDomain:isRowUpperRedundant(row)
     local mipsolver = self.mipsolver
-    return mipsolver:rowUpper(row) == kHighsInf or
-        (self.activitymaxinf_[row] == 0 and (self.activitymax_[row] - mipsolver:rowUpper(row)):le(self:feastol()))
+    if mipsolver:rowUpper(row) == kHighsInf then return true end
+    if self.activitymaxinf_[row] ~= 0 then return false end
+    -- (self.activitymax_[row] - mipsolver:rowUpper(row)):le(self:feastol())
+    local act = self.activitymax_[row]
+    local hi, lo = pairMinusNum(act.hi, act.lo, mipsolver:rowUpper(row))
+    return hi + lo <= self:feastol()
 end
 
 function HighsDomain:isRowLowerInfeasible(row)
     local mipsolver = self.mipsolver
-    return mipsolver:rowLower(row) ~= -kHighsInf and self.activitymaxinf_[row] == 0 and
-        (mipsolver:rowLower(row) - self.activitymax_[row]):gt(self:feastol())
+    if mipsolver:rowLower(row) == -kHighsInf or self.activitymaxinf_[row] ~= 0 then return false end
+    -- (mipsolver:rowLower(row) - self.activitymax_[row]):gt(self:feastol())
+    local act = self.activitymax_[row]
+    local hi, lo = pairNumMinus(mipsolver:rowLower(row), act.hi, act.lo)
+    return hi + lo > self:feastol()
 end
 
 function HighsDomain:isRowUpperInfeasible(row)
     local mipsolver = self.mipsolver
-    return mipsolver:rowUpper(row) ~= kHighsInf and self.activitymininf_[row] == 0 and
-        (self.activitymin_[row] - mipsolver:rowUpper(row)):gt(self:feastol())
+    if mipsolver:rowUpper(row) == kHighsInf or self.activitymininf_[row] ~= 0 then return false end
+    -- (self.activitymin_[row] - mipsolver:rowUpper(row)):gt(self:feastol())
+    local act = self.activitymin_[row]
+    local hi, lo = pairMinusNum(act.hi, act.lo, mipsolver:rowUpper(row))
+    return hi + lo > self:feastol()
 end
 
 function HighsDomain:isBinary(col)

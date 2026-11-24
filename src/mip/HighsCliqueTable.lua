@@ -50,6 +50,8 @@ local HighsHashTree = H.HighsHashTree
 local HighsHashTable = H.HighsHashTable
 local HighsHashHelpers = H.HighsHashHelpers
 local HighsCDouble = H.HighsCDouble
+local pairMinusNum, pairMinus, pairDivNum, pairAddNum, pairSubNum = HighsCDouble.pairMinusNum, HighsCDouble.pairMinus,
+    HighsCDouble.pairDivNum, HighsCDouble.pairAddNum, HighsCDouble.pairSubNum
 local HighsRandom = H.HighsRandom
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
@@ -1420,36 +1422,43 @@ function HighsCliqueTable:extractCliques(mipsolver, inds, vals, complementation,
         for i = 0, nbin - 1 do
             H.tick() -- (the port's yield point)
             local bincol = inds[perm[i]]
-            local impliedub = HighsCDouble.new(rhs) - vals[perm[i]]
+            -- (the HighsCDouble locals impliedub, colub, implcolub, coef and
+            -- constant as pairs of numbers, HighsCDouble.pair*)
+            -- impliedub = HighsCDouble.new(rhs) - vals[perm[i]]
+            local iuhi, iulo = pairMinusNum(rhs, 0.0, vals[perm[i]])
             if implics:tooManyVarBounds() then break end
             for j = nbin, ntotal - 1 do
                 if (j - nbin) % 64 == 63 then H.tick() end -- (the port's yield point)
                 local col = inds[perm[j]]
                 if not globaldom:isFixed(col) then
-                    local colub = HighsCDouble.new(globaldom.col_upper_[col]) - globaldom.col_lower_[col]
-                    local implcolub = impliedub / vals[perm[j]]
+                    -- colub = HighsCDouble.new(globaldom.col_upper_[col]) - globaldom.col_lower_[col]
+                    local cuhi, culo = pairMinusNum(globaldom.col_upper_[col], 0.0, globaldom.col_lower_[col])
+                    -- implcolub = impliedub / vals[perm[j]]
+                    local ichi, iclo = pairDivNum(iuhi, iulo, vals[perm[j]])
                     if mipsolver:isColIntegral(col) then
-                        implcolub = HighsCDouble.new(math_floor(implcolub:double() + mipsolver.mipdata_.feastol))
+                        ichi, iclo = math_floor(ichi + iclo + mipsolver.mipdata_.feastol), 0.0
                     end
 
-                    if implcolub:lt(colub - feastol) then
-                        local coef
-                        local constant
+                    -- implcolub:lt(colub - feastol)
+                    local th, tl = pairMinusNum(cuhi, culo, feastol)
+                    if ichi + iclo < th + tl then
+                        local chi, clo -- coef
+                        local khi, klo -- constant
 
                         if complementation[perm[i]] == -1 then
-                            coef = colub - implcolub
-                            constant = HighsCDouble.new(implcolub)
+                            chi, clo = pairMinus(cuhi, culo, ichi, iclo) -- colub - implcolub
+                            khi, klo = ichi, iclo
                         else
-                            coef = implcolub - colub
-                            constant = HighsCDouble.new(colub)
+                            chi, clo = pairMinus(ichi, iclo, cuhi, culo) -- implcolub - colub
+                            khi, klo = cuhi, culo
                         end
 
                         if complementation[perm[j]] == -1 then
-                            constant:sub(globaldom.col_upper_[col])
-                            implics:addVLB(col, bincol, -coef:double(), -constant:double())
+                            khi, klo = pairSubNum(khi, klo, globaldom.col_upper_[col]) -- constant:sub(...)
+                            implics:addVLB(col, bincol, -(chi + clo), -(khi + klo))
                         else
-                            constant:add(globaldom.col_lower_[col])
-                            implics:addVUB(col, bincol, coef:double(), constant:double())
+                            khi, klo = pairAddNum(khi, klo, globaldom.col_lower_[col]) -- constant:add(...)
+                            implics:addVUB(col, bincol, chi + clo, khi + klo)
                         end
                     end
                 end

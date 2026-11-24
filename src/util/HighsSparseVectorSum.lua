@@ -63,11 +63,18 @@ function HighsSparseVectorSum:getValueCDouble(index) return HighsCDouble.new(sel
 
 function HighsSparseVectorSum:clear()
     local values, nonzeroinds = self.values, self.nonzeroinds
+    -- (entry:set(0.0) written out: entry.hi, entry.lo = 0.0, 0.0)
     if 10 * nonzeroinds.n < 3 * values.n then
-        for k = 0, nonzeroinds.n - 1 do values[nonzeroinds[k]]:set(0.0) end
+        for k = 0, nonzeroinds.n - 1 do
+            local entry = values[nonzeroinds[k]]
+            entry.hi, entry.lo = 0.0, 0.0
+        end
     else
         -- values.assign(values.size(), false)
-        for index = 0, values.n - 1 do values[index]:set(0.0) end
+        for index = 0, values.n - 1 do
+            local entry = values[index]
+            entry.hi, entry.lo = 0.0, 0.0
+        end
     end
     vecClear(nonzeroinds)
 end

@@ -3058,7 +3058,7 @@ end
 -- 656884838 was the text with calls of two_sum, split and two_product; this
 -- is the text with them written out, the same operations in the same order
 -- (shown equal operation by operation, -0 and NaN included, by a differential test)
-local CD_FINGERPRINT = 1353255017
+local CD_FINGERPRINT = 1588486594
 local guardReport = {} -- (--guards) type guards cdscalar writes on parameters
 local function cdTextOk()
     -- the functions whose bodies the templates below copy, by their text

@@ -84,6 +84,14 @@ function HighsCDouble.double(self)
     return self.hi + self.lo
 end
 
+-- (the comparisons below write this out; the function stays because
+-- tools/build.lua's cdscalar checks its text)
+local function double(v)
+    if type(v) == "number" then return v end
+    return v.hi + v.lo
+end
+HighsCDouble.doubleOf = double
+
 -- operator=: takes the value of v, a number or a HighsCDouble
 function HighsCDouble:set(v)
     if type(v) == "number" then

@@ -122,6 +122,9 @@ function H.assessMatrix(log_options, class_name, matrix_name, vec_dim, num_vec, 
     -- Lambda to handle matrix entry magnitude
     local function okMatrixValueMagnitude(el)
         local abs_value = math_abs(matrix_value[el])
+        -- A NaN: both C++ comparisons below are false and the entry is kept;
+        -- decided first, as the game's Lua compares a NaN as true
+        if H.isnan(abs_value) then return true end
         -- Check that the value is not too large
         if abs_value >= large_matrix_value then
             if max_large_value < abs_value then max_large_value = abs_value end
@@ -139,6 +142,7 @@ function H.assessMatrix(log_options, class_name, matrix_name, vec_dim, num_vec, 
     end
 
     for ix = 0, num_vec - 1 do
+        if ix % 64 == 63 then H.tick() end -- (the port's yield point)
         local from_el = matrix_start[ix]
         local to_el = matrix_start[ix + 1]
         -- Account for any index-value pairs removed so far

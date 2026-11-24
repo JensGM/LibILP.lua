@@ -49,6 +49,7 @@ end
 
 -- Initialise an HVector instance
 function HVector:setup(size_)
+    H.tick() -- (the port's yield point)
     self.size = size_
     self.count = 0
     vecResize(self.index, size_)

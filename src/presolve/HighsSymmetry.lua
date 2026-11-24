@@ -16,9 +16,8 @@
 --   - A pointer into an array (HighsInt* distinguishCands, the columns of an
 --     orbitope matrix, a permutation inside a vector of permutations) is the
 --     array and an offset.
---   - pdqsort is a stable merge sort here (sortRange): where the order of the
---     C++ is not total, elements that compare equal stay in the order they
---     had, where pdqsort leaves them in an order of its own.
+--   - pdqsort is HiGHS's own (sortRange calls H.pdqsort): where the order of
+--     the C++ is not total, elements that compare equal end in HiGHS's order.
 --   - HighsSymmetryDetection:run(symmetries, timer, timeLimit): the timer is
 --     not passed in the port (PORTING.md); run(symmetries, timeLimit) and
 --     run(symmetries) are accepted, and a timer that is passed is read.
@@ -38,6 +37,9 @@ local HighsHashHelpers = H.HighsHashHelpers
 local pair_hash = HighsHashHelpers.pair_hash
 local sparse_combine = HighsHashHelpers.sparse_combine
 local hash_words = HighsHashHelpers.hash_words
+-- (the port's yield point in updateCellMembership: the hashes updated since
+-- the last one, counted over calls)
+local yieldWork = 0
 local u64add = H.u64.add
 local u64lt = H.u64.lt
 local kHighsInf = H.kHighsInf
@@ -54,72 +56,21 @@ local TWO32 = 4294967296
 -- helpers for the algorithms of <algorithm> on ranges of a vector
 --------------------------------------------------------------------------
 
--- pdqsort(v.begin() + first, v.begin() + last, less): a stable merge sort
-local sortTmp = {}
-local function sortRange(v, first, last, less)
-    local n = last - first
-    if n < 2 then return end
-    if n <= 16 then
-        -- insertion sort
-        for i = first + 1, last - 1 do
-            local x = v[i]
-            local j = i - 1
-            while j >= first and less(x, v[j]) do
-                v[j + 1] = v[j]
-                j = j - 1
-            end
-            v[j + 1] = x
-        end
-        return
-    end
-    local width = 1
-    local src, dst = v, sortTmp
-    local srcOff, dstOff = first, 0
-    while width < n do
-        local i = 0
-        while i < n do
-            local mid = math_min(i + width, n)
-            local hi = math_min(i + 2 * width, n)
-            local a, b, k = i, mid, i
-            while a < mid and b < hi do
-                if less(src[srcOff + b], src[srcOff + a]) then
-                    dst[dstOff + k] = src[srcOff + b]
-                    b = b + 1
-                else
-                    dst[dstOff + k] = src[srcOff + a]
-                    a = a + 1
-                end
-                k = k + 1
-            end
-            while a < mid do
-                dst[dstOff + k] = src[srcOff + a]
-                a = a + 1
-                k = k + 1
-            end
-            while b < hi do
-                dst[dstOff + k] = src[srcOff + b]
-                b = b + 1
-                k = k + 1
-            end
-            i = hi
-        end
-        src, dst = dst, src
-        srcOff, dstOff = dstOff, srcOff
-        width = width * 2
-    end
-    if src ~= v then
-        for i = 0, n - 1 do v[first + i] = src[srcOff + i] end
-    end
-    for i = 0, n - 1 do sortTmp[i] = nil end
-end
+-- pdqsort(v.begin() + first, v.begin() + last, less): HiGHS's own (H.pdqsort);
+-- pdqsort(v.begin() + first, v.begin() + last) on integers is
+-- sortRange(v, first, last) (std::less: the branchless partition, as in C++)
+local function sortRange(v, first, last, less) H.pdqsort(v, first, last, less) end
 
 -- std::partition(v.begin() + first, v.begin() + last, pred) as libstdc++
 -- does it for bidirectional iterators; returns the position of the first
 -- element of the second group
 local function partitionRange(v, first, last, pred)
+    local tested = 0 -- (for the port's yield point: pred may be costly)
     while true do
         while true do
             if first == last then return first end
+            tested = tested + 1
+            if tested % 64 == 0 then H.tick() end -- (the port's yield point)
             if pred(v[first]) then
                 first = first + 1
             else
@@ -129,6 +80,8 @@ local function partitionRange(v, first, last, pred)
         last = last - 1
         while true do
             if first == last then return first end
+            tested = tested + 1
+            if tested % 64 == 0 then H.tick() end -- (the port's yield point)
             if not pred(v[last]) then
                 last = last - 1
             else
@@ -691,7 +644,7 @@ function HighsSymmetries:computeStabilizerOrbits(localdom, workspace)
         end
     end
     stabilizerOrbits.symmetries = self
-    sortRange(stabilizedCols, 0, stabilizedCols.n, function(a, b) return a < b end)
+    sortRange(stabilizedCols, 0, stabilizedCols.n)
     if orbitCols.n ~= 0 then
         local function orbitOf(col)
             return self:getOrbit(col, workspace.orbitPartition, workspace.linkCompressionStack)
@@ -1123,7 +1076,7 @@ function HighsSymmetryDetection:initializeGroundSet()
     local numVertices = self.numVertices
     self.vertexGroundSet = vecCopy(self.currentPartition)
     local vertexGroundSet = self.vertexGroundSet
-    sortRange(vertexGroundSet, 0, vertexGroundSet.n, function(a, b) return a < b end)
+    sortRange(vertexGroundSet, 0, vertexGroundSet.n)
     vecResize(self.vertexPosition, self.vertexToCell.n, -1)
     for i = 0, numVertices - 1 do self.vertexPosition[vertexGroundSet[i]] = i end
 
@@ -1181,8 +1134,10 @@ function HighsSymmetryDetection:initializeHashValues()
     local Gstart, Gend, Gedge = self.Gstart, self.Gend, self.Gedge
     local vertexHash = self.vertexHash
     for i = 0, self.numVertices - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local cell = self.vertexToCell[i]
         for j = Gstart[i], Gend[i] - 1 do
+            if (j - Gstart[i]) % 32 == 31 then H.tick() end -- (the port's yield point: a long row)
             local h = vertexHash:index(Gedge[j].first).value_
             h.hi, h.lo = sparse_combine(h.hi, h.lo, cell, 0, Gedge[j].second)
         end
@@ -1208,6 +1163,8 @@ function HighsSymmetryDetection:updateCellMembership(i, cell, markForRefinement)
                 local edge = Gedge[j]
                 local edgeDestinationCell = vertexToCell[edge.first]
                 if currentPartitionLinks[edgeDestinationCell] - edgeDestinationCell ~= 1 then
+                    yieldWork = yieldWork + 1
+                    if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
                     local h = vertexHash:index(edge.first).value_
                     h.hi, h.lo = sparse_combine(h.hi, h.lo, cell, 0, edge.second)
                     self:markCellForRefinement(edgeDestinationCell)
@@ -1307,6 +1264,7 @@ function HighsSymmetryDetection:partitionRefinement()
     end
 
     while refinementQueue.n ~= 0 do
+        H.tick() -- (the port's yield point)
         popHeap(refinementQueue)
 
         local cellStart = refinementQueue[refinementQueue.n - 1]
@@ -1349,6 +1307,7 @@ function HighsSymmetryDetection:partitionRefinement()
                 local lastHi, lastLo = lastHash.hi, lastHash.lo
                 local i = cellStart + 1
                 while i < cellEnd do
+                    if i % 32 == 31 then H.tick() end -- (the port's yield point)
                     local vertex = currentPartition[i]
                     -- get this vertex hash value
                     local hash = vertexHash:index(vertex).value_
@@ -1627,20 +1586,28 @@ function HighsSymmetryDetection:loadModelAsGraph(model, epsilon)
     local a_index, a_value, a_start = model.a_matrix_.index_, model.a_matrix_.value_, model.a_matrix_.start_
     local numNz = a_index.n
     local Gedge = self.Gedge
-    for k = Gedge.n, 2 * numNz - 1 do Gedge[k] = { first = 0, second = 0 } end
+    for k = Gedge.n, 2 * numNz - 1 do
+        if k % 1024 == 1023 then H.tick() end -- (the port's yield point)
+        Gedge[k] = { first = 0, second = 0 }
+    end
     Gedge.n = 2 * numNz
     for k = 0, numNz - 1 do
+        if k % 2048 == 2047 then H.tick() end -- (the port's yield point)
         Gedge[k].first = a_index[k] + numCol
         Gedge[k].second = 0
     end
 
     local Gstart = self.Gstart
     vecResize(Gstart, numVertices + 1)
-    for k = 0, a_start.n - 1 do Gstart[k] = a_start[k] end
+    for k = 0, a_start.n - 1 do
+        if k % 2048 == 2047 then H.tick() end -- (the port's yield point)
+        Gstart[k] = a_start[k]
+    end
 
     -- set up the column colors and count row sizes
     local rowSizes = vecNew(numRow, 0)
     for i = 0, numCol - 1 do
+        if i % 32 == 31 then H.tick() end -- (the port's yield point)
         for j = Gstart[i], Gstart[i + 1] - 1 do
             Gedge[j].second = coloring:color(a_value[j])
             rowSizes[a_index[j]] = rowSizes[a_index[j]] + 1
@@ -1661,6 +1628,7 @@ function HighsSymmetryDetection:loadModelAsGraph(model, epsilon)
 
     -- finally add the nonzeros to the row major matrix
     for i = 0, numCol - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         for j = Gstart[i], Gstart[i + 1] - 1 do
             local row = a_index[j]
             local ARpos = Gstart[numCol + row + 1] - rowSizes[row]
@@ -1678,6 +1646,7 @@ function HighsSymmetryDetection:loadModelAsGraph(model, epsilon)
     -- permutation.
     local indexOffset = numCol + 1
     for i = 0, numCol - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local matrixCol = {
             cost = coloring:color(model.col_cost_[i]),
             lb = coloring:color(model.col_lower_[i]),
@@ -1701,6 +1670,7 @@ function HighsSymmetryDetection:loadModelAsGraph(model, epsilon)
 
     indexOffset = 2 * numCol + 1
     for i = 0, numRow - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local matrixRow = {
             lb = coloring:color(model.row_lower_[i]),
             ub = coloring:color(model.row_upper_[i]),

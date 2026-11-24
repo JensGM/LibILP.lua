@@ -74,6 +74,7 @@ function M.FM_2WayNodeRefine2Sided(ctrl, graph, niter)
         to = (pwgts[0] < pwgts[1] and 0 or 1)
         nswaps = 0
         while nswaps < nvtxs do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             u[0] = M.rpqSeeTopVal(queues[0])
             u[1] = M.rpqSeeTopVal(queues[1])
             local stop = false
@@ -180,6 +181,7 @@ function M.FM_2WayNodeRefine2Sided(ctrl, graph, niter)
         -- Roll back computation
         nswaps = nswaps - 1
         while nswaps > mincutorder do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             higain = swaps[nswaps]
 
             to = where[higain]
@@ -296,6 +298,7 @@ function M.FM_2WayNodeRefine1Sided(ctrl, graph, niter)
         mindiff = iabs(pwgts[0] - pwgts[1])
         nswaps = 0
         while nswaps < nvtxs do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             higain = M.rpqGetTop(queue)
             if higain == -1 then
                 break
@@ -377,6 +380,7 @@ function M.FM_2WayNodeRefine1Sided(ctrl, graph, niter)
         -- Roll back computation
         nswaps = nswaps - 1
         while nswaps > mincutorder do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             higain = swaps[nswaps]
 
             pwgts[2] = pwgts[2] + vwgt[higain]
@@ -480,6 +484,7 @@ function M.FM_2WayNodeBalance(ctrl, graph)
 
     -- Get into the FM loop
     for nswaps = 0, nvtxs - 1 do
+        if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
         higain = M.rpqGetTop(queue)
         if higain == -1 then
             break

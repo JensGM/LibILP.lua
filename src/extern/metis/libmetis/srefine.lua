@@ -69,6 +69,7 @@ function M.Compute2WayNodePartitionParams(ctrl, graph)
     -- Compute now the separator external degrees
     nbnd = 0
     for i = 0, nvtxs - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
         me = where[i]
         pwgts[me] = pwgts[me] + vwgt[i]
 
@@ -101,6 +102,7 @@ function M.Project2WayNodePartition(ctrl, graph)
     local cmap = graph.cmap
 
     M.Allocate2WayNodePartitionMemory(ctrl, graph)
+    H.tick() -- (the port's yield point)
     local where = graph.where
 
     -- Project the partition

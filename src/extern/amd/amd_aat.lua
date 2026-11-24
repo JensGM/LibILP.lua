@@ -37,6 +37,7 @@ function amd.amd_aat(n, Ap, Ai, Len, Tp, Info)
     nz = Ap[n]
 
     for k = 0, n - 1 do
+        if k % 128 == 127 then H.tick() end -- (the port's yield point)
         p1 = Ap[k]
         p2 = Ap[k + 1]
 

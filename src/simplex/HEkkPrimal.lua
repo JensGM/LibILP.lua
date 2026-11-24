@@ -61,16 +61,8 @@ local kSimplexPrimalCorrectionStrategyAlways = H.kSimplexPrimalCorrectionStrateg
 local algorithm = SimplexAlgorithm.kPrimal
 
 -- pdqsort(v.begin(), v.end()) for a vector of pairs { first = , second = }: by first, then second
-local function pairLess(a, b)
-    if a.first ~= b.first then return a.first < b.first end
-    return a.second < b.second
-end
-local function sortPairs(v)
-    local list = {}
-    for i = 0, v.n - 1 do list[i + 1] = v[i] end
-    table.sort(list, pairLess)
-    for i = 0, v.n - 1 do v[i] = list[i + 1] end
-end
+-- (H.pdqsort, which yields while it sorts)
+local function sortPairs(v) H.pdqsort(v, 0, v.n) end
 
 local HEkkPrimal = {}
 HEkkPrimal.__index = HEkkPrimal

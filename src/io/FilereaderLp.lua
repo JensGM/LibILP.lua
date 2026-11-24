@@ -96,7 +96,7 @@ function FilereaderLp:writeToFileValue(file, value, force_plus)
     --
     -- (the infinities and NaN as C99 prints them, whatever the C library under string.format does)
     local text
-    if value ~= value then
+    if H.isnan(value) then
         text = force_plus and "+nan" or "nan"
     elseif value == kHighsInf then
         text = force_plus and "+inf" or "inf"

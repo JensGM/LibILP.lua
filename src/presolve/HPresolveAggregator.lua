@@ -79,6 +79,7 @@ function HPresolve:aggregator(postsolve_stack)
     local nfail = 0
     local i = 0
     while i < substitutionOpportunities.n do
+        if i % 8 == 7 then H.tick() end -- (the port's yield point)
         local row = substitutionOpportunities[i].first
         local col = substitutionOpportunities[i].second
 
@@ -200,6 +201,7 @@ function HPresolve:substituteRowColRhs(row, col, rhs)
     local rowpositions = self.rowpositions
     local coliter = self.colhead[col]
     while coliter ~= -1 do
+        H.tick() -- (the port's yield point)
         local colrow = Arow[coliter]
         local colval = Avalue[coliter]
 

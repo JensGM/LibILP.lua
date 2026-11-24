@@ -23,7 +23,7 @@ local abs, huge = math.abs, math.huge
 local band = bit.band
 local vec, vecNew, vecPush = H.vec, H.vecNew, H.vecPush
 local max, min, isfinite = Ipx.max, Ipx.min, Ipx.isfinite
-local function isinf(x) return x == huge or x == -huge end
+local isinf = H.isinf -- (NaN-safe in the game: util/HighsVec)
 
 local Crossover = {}
 Crossover.__index = Crossover

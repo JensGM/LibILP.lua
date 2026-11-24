@@ -171,7 +171,7 @@ local fixture = {
 local function sameValue(a, b)
     if a == b then return true end
     if type(a) ~= "number" or type(b) ~= "number" then return false end
-    if a ~= a or b ~= b then return false end
+    if LibILP.highs.isnan(a) or LibILP.highs.isnan(b) then return false end
     if math.abs(b) == inf or math.abs(a) == inf then return false end
     return math.abs(a - b) <= 1e-9 * math.max(1, math.abs(b))
 end

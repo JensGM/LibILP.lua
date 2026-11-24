@@ -428,10 +428,17 @@ function Highs:basisForSolution()
     self:invalidateBasis()
     local num_basic = 0
     local basis = H.HighsBasis.new()
+    -- |bound - value| <= tol; with an infinite bound and value (or a NaN
+    -- value) the difference is a NaN, for which C++'s `<=` is false. Tested
+    -- first, as the game's Lua compares a NaN as true.
+    local function atBound(bound, value)
+        local difference = math_abs(bound - value)
+        return not H.isnan(difference) and difference <= options_.primal_feasibility_tolerance
+    end
     for iCol = 0, lp.num_col_ - 1 do
-        if math_abs(lp.col_lower_[iCol] - solution_.col_value[iCol]) <= options_.primal_feasibility_tolerance then
+        if atBound(lp.col_lower_[iCol], solution_.col_value[iCol]) then
             vecPush(basis.col_status, HighsBasisStatus.kLower)
-        elseif math_abs(lp.col_upper_[iCol] - solution_.col_value[iCol]) <= options_.primal_feasibility_tolerance then
+        elseif atBound(lp.col_upper_[iCol], solution_.col_value[iCol]) then
             vecPush(basis.col_status, HighsBasisStatus.kUpper)
         else
             num_basic = num_basic + 1
@@ -439,9 +446,9 @@ function Highs:basisForSolution()
         end
     end
     for iRow = 0, lp.num_row_ - 1 do
-        if math_abs(lp.row_lower_[iRow] - solution_.row_value[iRow]) <= options_.primal_feasibility_tolerance then
+        if atBound(lp.row_lower_[iRow], solution_.row_value[iRow]) then
             vecPush(basis.row_status, HighsBasisStatus.kLower)
-        elseif math_abs(lp.row_upper_[iRow] - solution_.row_value[iRow]) <= options_.primal_feasibility_tolerance then
+        elseif atBound(lp.row_upper_[iRow], solution_.row_value[iRow]) then
             vecPush(basis.row_status, HighsBasisStatus.kUpper)
         else
             num_basic = num_basic + 1

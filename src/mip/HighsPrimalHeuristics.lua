@@ -20,11 +20,9 @@
 --     HighsSearch:destroy() if the class has one, otherwise the destroy() of
 --     its local domain, which is what ~HighsSearch does.
 --   - `goto retry` in RENS and RINS is a loop around the part from the label.
---   - pdqsort is a stable sort: the orders of the sorts in setupIntCols, RENS
---     and RINS are total (they end on a hash or the column); that of the
---     lurking bounds in rootReducedCost (by the cutoff bound) is not, and
---     bounds of equal cutoff stay in the order getLurkingBounds gives them.
---     std::partition in RINS is the algorithm of libstdc++ for bidirectional
+--   - pdqsort is H.pdqsort, HiGHS's own: the lurking bounds of
+--     rootReducedCost (by the cutoff bound) have ties, which end in HiGHS's
+--     order. std::partition in RINS is the algorithm of libstdc++ for bidirectional
 --     iterators.
 --   - HighsHashHelpers::hash(uint64_t) is HighsHashHelpers.hash_u64 of its
 --     two halves.
@@ -100,17 +98,9 @@ local function releaseSearch(heur)
     end
 end
 
--- a stable sort of v[first .. last - 1] by less
-local function sortRange(v, first, last, less)
-    local list = {}
-    for i = first, last - 1 do list[#list + 1] = { v[i], i } end
-    table_sort(list, function(a, b)
-        if less(a[1], b[1]) then return true end
-        if less(b[1], a[1]) then return false end
-        return a[2] < b[2]
-    end)
-    for k = 1, #list do v[first + k - 1] = list[k][1] end
-end
+-- pdqsort(v.begin() + first, v.begin() + last, less): HiGHS's own pdqsort (H.pdqsort, in Lua
+-- so that it can give the frame back), so that ties end in HiGHS's order
+local function sortRange(v, first, last, less) H.pdqsort(v, first, last, less) end
 
 -- std::partition(v.begin() + first, v.begin() + last, pred) of libstdc++
 local function partitionRange(v, first, last, pred)
@@ -421,6 +411,7 @@ function HighsPrimalHeuristics:rootReducedCost(worker)
     local lower_bound = mipdata.lower_bound + mipdata.feastol
 
     for k = 0, lurkingBounds.n - 1 do
+        H.tick() -- (the port's yield point)
         local domchg = lurkingBounds[k]
         currCutoff = domchg.first
 
@@ -1040,6 +1031,7 @@ function HighsPrimalHeuristics:tryRoundedPoint(worker, point, solution_source)
     local intcols = self.intcols
     local numintcols = intcols.n
     for i = 0, numintcols - 1 do
+        if i % 8 == 7 then H.tick() end -- (the port's yield point)
         local col = intcols[i]
         local intval = point[col]
         -- check if solution value of integer-constrained variable is actually
@@ -1117,6 +1109,7 @@ function HighsPrimalHeuristics:linesearchRounding(worker, point1, point2, soluti
     local alpha = 0.0
 
     while alpha < 1.0 do
+        H.tick() -- (the port's yield point)
         local nextalpha = 1.0
         local reachedpoint2 = true
         -- printf("trying alpha = %g\n", alpha);
@@ -1161,6 +1154,7 @@ function HighsPrimalHeuristics:randomizedRounding(worker, relaxationsol)
     local intcols = self.intcols
 
     for k = 0, intcols.n - 1 do
+        if k % 8 == 7 then H.tick() end -- (the port's yield point)
         local i = intcols[k]
         local intval
         if mipdata.uplocks[i] == 0 then

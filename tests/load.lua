@@ -14,13 +14,20 @@
 -- It also gives the port a way to the file system, which it does not have in
 -- the game: H.readFile(path) returns the file's text (nil if it cannot be
 -- opened), H.writeFile(path, text) writes it and returns true or false.
-if not rawget(_G, "LibILP") then dofile("LibILP.lua") end
+--
+-- LIBILP_BUILD=build loads the library from the build step's output (the
+-- same tree under build/: LibILP.lua, LibILP.toc, src/) instead of the
+-- source. The build is made from the whole program, so it is always loaded
+-- whole, in the order of its LibILP.toc.
+local ROOT = os.getenv("LIBILP_BUILD")
+ROOT = ROOT and ROOT ~= "" and (ROOT:gsub("/*$", "") .. "/") or ""
+if not rawget(_G, "LibILP") then dofile(ROOT .. "LibILP.lua") end
 local H = LibILP.highs
 H.loaded = H.loaded or {}
 
 local function load(name)
     if not H.loaded[name] then
-        dofile("src/" .. name .. ".lua")
+        dofile(ROOT .. "src/" .. name .. ".lua")
         H.loaded[name] = true
     end
 end
@@ -49,7 +56,7 @@ end
 -- A file that does not load (it is being written) is reported once and the
 -- rest still load, so that one broken file does not hide every test.
 local function loadAll()
-    for line in io.lines("LibILP.toc") do
+    for line in io.lines(ROOT .. "LibILP.toc") do
         local name = line:match("^src\\(.+)%.lua%s*$")
         if name then
             name = name:gsub("\\", "/")
@@ -63,7 +70,7 @@ local function loadAll()
 end
 
 return function(...)
-    if select("#", ...) == 0 then loadAll() end
+    if select("#", ...) == 0 or ROOT ~= "" then loadAll() end
     for index = 1, select("#", ...) do load((select(index, ...))) end
     return H
 end

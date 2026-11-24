@@ -21,8 +21,8 @@
 --     methods. Nothing that iterates over it depends on the order.
 --   * chooseFinalLargeAlpha returns breakIndex, breakGroup (its reference
 --     arguments, PORTING.md); the others keep their signatures.
---   * pdqsort on the pairs is a sort by first, then second (the pairs are
---     distinct, so any sort gives HiGHS's order).
+--   * pdqsort on the pairs is H.pdqsort, by first, then second (the pairs
+--     are distinct, so any sort gives HiGHS's order).
 --   * The timers and the reports that only print (debugReportBfrtVar, the
 --     debugDualChuzcFail* calls of HSimplexDebug) are dropped (PORTING.md,
 --     "No output"); assert() is not carried over.
@@ -70,6 +70,7 @@ end
 -- A vector of pairs resized to n, every slot with a table of its own
 local function resizePairs(v, n)
     for i = v.n, n - 1 do
+        if i % 1024 == 1023 then H.tick() end -- (the port's yield point)
         if v[i] == nil then v[i] = { first = 0, second = 0 } end
     end
     v.n = n
@@ -84,19 +85,8 @@ local function assignPairs(v, w)
     end
 end
 
-local function pairLess(a, b)
-    return a.first < b.first or (a.first == b.first and a.second < b.second)
-end
-
--- pdqsort(v.begin(), v.begin() + count)
-local sort_buffer = {}
-local function sortPairs(v, count)
-    local buffer = sort_buffer
-    for i = 1, count do buffer[i] = v[i - 1] end
-    for i = count + 1, #buffer do buffer[i] = nil end
-    table.sort(buffer, pairLess)
-    for i = 1, count do v[i - 1] = buffer[i] end
-end
+-- pdqsort(v.begin(), v.begin() + count): H.pdqsort, which yields while it sorts
+local function sortPairs(v, count) H.pdqsort(v, 0, count) end
 
 local HEkkDualRow = {}
 HEkkDualRow.__index = HEkkDualRow
@@ -186,6 +176,7 @@ function HEkkDualRow:chooseMakepack(row, offset)
     local packIndex, packValue = self.packIndex, self.packValue
     local packCount = self.packCount
     for i = 0, rowCount - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         local index = rowIndex[i]
         local value = rowArray[index]
         packIndex[packCount] = index + offset
@@ -209,6 +200,7 @@ function HEkkDualRow:choosePossible()
     local workMove, workDual, workData = self.workMove, self.workDual, self.workData
 
     for i = 0, self.packCount - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         local iCol = packIndex[i]
         local move = workMove[iCol]
         local alpha = packValue[i] * move_out * move
@@ -260,6 +252,7 @@ function HEkkDualRow:chooseFinal()
     local totalDelta = abs(self.workDelta)
     local selectTheta = 10 * self.workTheta + 1e-7
     while true do
+        H.tick() -- (the port's yield point)
         for i = workCount, fullCount - 1 do
             local iCol = workData[i].first
             local alpha = workData[i].second
@@ -424,6 +417,7 @@ function HEkkDualRow:chooseFinalWorkGroupQuad()
     local prev_selectTheta = selectTheta
 
     while selectTheta < kMaxSelectTheta do
+        H.tick() -- (the port's yield point)
         local remainTheta = kInitialRemainTheta
         for i = workCount, fullCount - 1 do
             local iCol = workData[i].first
@@ -629,6 +623,7 @@ function HEkkDualRow:updateFlip(bfrtColumn)
     local dual_objective_value_change = 0
     bfrtColumn:clear()
     for i = 0, self.workCount - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         local iCol = workData[i].first
         local change = workData[i].second
         local local_dual_objective_change = change * workDual[iCol]
@@ -651,6 +646,7 @@ function HEkkDualRow:updateDual(theta)
     local packIndex, packValue = self.packIndex, self.packValue
     local dual_objective_value_change = 0
     for i = 0, self.packCount - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         workDual[packIndex[i]] = workDual[packIndex[i]] - theta * packValue[i]
         -- Identify the change to the dual objective
         local iCol = packIndex[i]
@@ -670,6 +666,7 @@ function HEkkDualRow:createFreelist()
     local freeList = self.freeList
     freeList:clear()
     for i = 0, ekk_instance_.lp_.num_col_ + ekk_instance_.lp_.num_row_ - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         if nonbasicFlag[i] ~= 0 and highs_isInfinity(-workLower[i]) and highs_isInfinity(workUpper[i]) then
             freeList:insert(i)
         end
@@ -687,7 +684,10 @@ function HEkkDualRow:createFreemove(row_ep)
         local move_out = self.workDelta < 0 and -1 or 1
         local a_matrix = ekk_instance_.lp_.a_matrix_
         local nonbasicMove = ekk_instance_.basis_.nonbasicMove_
+        local visited = 0 -- (passes since the last yield point)
         for iVar in pairs(freeList.member) do
+            visited = visited + 1
+            if visited % 64 == 0 then H.tick() end -- (the port's yield point)
             local alpha = a_matrix:computeDot(row_ep, iVar)
             if abs(alpha) > Ta then
                 if alpha * move_out > 0 then
@@ -722,6 +722,7 @@ function HEkkDualRow:computeDevexWeight(slice)
     local packIndex, packValue = self.packIndex, self.packValue
     local computed_edge_weight = 0
     for el_n = 0, self.packCount - 1 do
+        if el_n % 512 == 511 then H.tick() end -- (the port's yield point)
         local vr_n = packIndex[el_n]
         if nonbasicFlag[vr_n] ~= 0 then
             local pv = work_devex_index[vr_n] * packValue[el_n]

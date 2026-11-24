@@ -150,6 +150,7 @@ function M.GrowBisection(ctrl, graph, ntpwgts, niparts)
 
         -- Start the BFS from queue to get a partition
         while true do
+            if first % 64 == 63 then H.tick() end -- (the port's yield point)
             local skip = false -- continue
             if first == last then -- Empty. Disconnected graph!
                 if nleft == 0 or drain ~= 0 then
@@ -289,6 +290,7 @@ function M.GrowBisectionNode(ctrl, graph, ntpwgts, niparts)
 
         -- Start the BFS from queue to get a partition
         while true do
+            if first % 64 == 63 then H.tick() end -- (the port's yield point)
             local skip = false -- continue
             if first == last then -- Empty. Disconnected graph!
                 if nleft == 0 or drain ~= 0 then

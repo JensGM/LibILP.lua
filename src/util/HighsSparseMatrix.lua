@@ -1011,6 +1011,7 @@ function HighsSparseMatrix:createRowwise(matrix)
     vecResize(ar_value, num_nz)
     -- Insert the entries
     for iCol = 0, num_col - 1 do
+        if iCol % 128 == 127 then H.tick() end -- (the port's yield point)
         for iEl = a_start[iCol], a_start[iCol + 1] - 1 do
             local iRow = a_index[iEl]
             local iToEl = ar_end[iRow]
@@ -1056,6 +1057,7 @@ function HighsSparseMatrix:createColwise(matrix)
     vecResize(a_value, num_nz)
     -- Insert the entries
     for iRow = 0, num_row - 1 do
+        if iRow % 128 == 127 then H.tick() end -- (the port's yield point)
         for iEl = ar_start[iRow], ar_start[iRow + 1] - 1 do
             local iCol = ar_index[iEl]
             local iToEl = a_end[iCol]
@@ -1288,6 +1290,7 @@ function HighsSparseMatrix:createRowwisePartitioned(matrix, in_partition)
     local ar_end = vecNew(num_row, 0)
     -- Count the nonzeros of nonbasic and basic columns in each row
     for iCol = 0, num_col - 1 do
+        if iCol % 128 == 127 then H.tick() end -- (the port's yield point)
         if all_in_partition or isSet(in_partition[iCol]) then
             for iEl = a_start[iCol], a_start[iCol + 1] - 1 do
                 local iRow = a_index[iEl]
@@ -1311,6 +1314,7 @@ function HighsSparseMatrix:createRowwisePartitioned(matrix, in_partition)
     vecResize(ar_index, num_nz)
     vecResize(ar_value, num_nz)
     for iCol = 0, num_col - 1 do
+        if iCol % 128 == 127 then H.tick() end -- (the port's yield point)
         if all_in_partition or isSet(in_partition[iCol]) then
             for iEl = a_start[iCol], a_start[iCol + 1] - 1 do
                 local iRow = a_index[iEl]
@@ -1362,6 +1366,7 @@ function HighsSparseMatrix:priceByColumn(quad_precision, result, column, debug_r
     local result_array, result_index = result.array, result.index
     result.count = 0
     for iCol = 0, self.num_col_ - 1 do
+        if iCol % 256 == 255 then H.tick() end -- (the port's yield point)
         local value = 0
         if quad_precision then
             local hi, lo = 0.0, 0.0
@@ -1407,6 +1412,7 @@ local function priceByRowDenseResult(self, result, column, from_index)
     local column_index, column_array = column.index, column.array
     local partitioned = self.format_ == kRowwisePartitioned
     for ix = from_index, column.count - 1 do
+        if ix % 32 == 31 then H.tick() end -- (the port's yield point)
         local iRow = column_index[ix]
         local multiplier = column_array[iRow]
         -- Determine whether p_end_ or the next start_ should be used to end the
@@ -1436,6 +1442,7 @@ local function priceByRowDenseResultQuad(self, result_hi, result_lo, column, fro
     local column_index, column_array = column.index, column.array
     local partitioned = self.format_ == kRowwisePartitioned
     for ix = from_index, column.count - 1 do
+        if ix % 32 == 31 then H.tick() end -- (the port's yield point)
         local iRow = column_index[ix]
         local multiplier = column_array[iRow]
         -- Determine whether p_end_ or the next start_ should be used to end the
@@ -1486,6 +1493,7 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
     if expected_density <= kHyperPriceDensity then
         local inv_num_col = 1.0 / num_col_
         for ix = next_index, column.count - 1 do
+            if ix % 32 == 31 then H.tick() end -- (the port's yield point)
             local iRow = column_index[ix]
             -- Determine whether p_end_ or the next start_ ends the loop
             local to_iEl
@@ -1529,6 +1537,7 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
             -- Determine indices of nonzeros in result
             result.count = 0
             for iCol = 0, num_col_ - 1 do
+                if iCol % 512 == 511 then H.tick() end -- (the port's yield point)
                 local value1 = quad_hi[iCol] + quad_lo[iCol]
                 if math_abs(value1) < kHighsTiny then
                     result_array[iCol] = 0
@@ -1543,6 +1552,7 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
             -- Determine indices of nonzeros in result
             result.count = 0
             for iCol = 0, num_col_ - 1 do
+                if iCol % 512 == 511 then H.tick() end -- (the port's yield point)
                 local value1 = result_array[iCol]
                 if math_abs(value1) < kHighsTiny then
                     result_array[iCol] = 0

@@ -88,6 +88,10 @@ end
 
 function Approx(a, b, epsilon, margin)
     if type(a) ~= "number" or type(b) ~= "number" then return false end
+    -- a NaN is not approximately anything (tested as H.isnan does, so that it
+    -- also holds in the game's Lua, where a NaN compares equal to everything)
+    local function isnan(x) return x ~= x or (x == 0 and x == 1) end
+    if isnan(a) or isnan(b) then return false end
     if a == b then return true end
     local allowed = math.max(margin or 0, (epsilon or 1.19209290e-5) * math.abs(b))
     return math.abs(a - b) <= allowed

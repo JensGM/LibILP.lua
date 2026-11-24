@@ -357,6 +357,7 @@ function KKTSolverBasis:DropDual(iterate, info)
     end
 
     while candidates.n > 0 do
+        H.tick() -- (the port's yield point)
         local jn = candidates[candidates.n - 1]
         -- Pivot jn into the basis if volume increases sufficiently.
         local s = colscale_[jn]

@@ -24,6 +24,15 @@ local ParallelTechnique = H.hipo.ParallelTechnique
 
 local LinearSolver = Hipo.LinearSolver
 
+-- a / b for the size ratios below, with 0 where C++ divides 0 by 0 (an empty
+-- or trivial model) and gets a NaN. Every use is `ratio > t` with t >= 0,
+-- false for that NaN and for 0 alike; the game's Lua does not compare a NaN
+-- reliably, so none is made.
+local function sizeRatio(a, b)
+    if a == 0 and b == 0 then return 0 end
+    return a / b
+end
+
 local FactorHighsSolver = setmetatable({}, { __index = LinearSolver })
 FactorHighsSolver.__index = FactorHighsSolver
 Hipo.FactorHighsSolver = FactorHighsSolver
@@ -361,6 +370,7 @@ function FactorHighsSolver:chooseOrdering(rows, ptr, signs, S, ordering, nla)
     for i = 0, k - 1 do symbolics[i] = S:copy() end
 
     local function run_ordering_and_analyse(i)
+        H.tick() -- (the port's yield point)
         if n > 0 then
             if orderings_to_try[i] == H.kHipoMetisString then
                 local status = FH_:reorderMetis(n, rows.n, full_rows, full_ptr, permutations[i], true,
@@ -376,8 +386,10 @@ function FactorHighsSolver:chooseOrdering(rows, ptr, signs, S, ordering, nla)
         end
 
         if failure[i] then return end
+        H.tick() -- (the port's yield point)
 
         failure[i] = FH_:analyse(symbolics[i], ptr.n - 1, rows.n, rows, ptr, signs, permutations[i]) ~= 0
+        H.tick() -- (the port's yield point)
     end
 
     -- (highs::parallel::for_each over the orderings when parallel: in order here)
@@ -408,7 +420,7 @@ function FactorHighsSolver:chooseOrdering(rows, ptr, signs, S, ordering, nla)
         local chosen = -1
         for c = 0, consider.n - 1 do
             local i = consider[c]
-            local sn_avg_size = symbolics[i]:size() / symbolics[i]:sn()
+            local sn_avg_size = sizeRatio(symbolics[i]:size(), symbolics[i]:sn())
             if sn_avg_size > best_sn_size then
                 best_sn_size = sn_avg_size
                 chosen = i
@@ -479,8 +491,8 @@ function FactorHighsSolver:setParallelBeforeSymbolic()
     -- (kOrderNE again, as in HiGHS)
     options_:chooseParallel(ParallelTechnique.kOrderNE, parallel_order_AS_default)
 
-    local A_nz_per_col = A:numNz() / A.num_col_
-    local A_nz_per_row = A:numNz() / A.num_row_
+    local A_nz_per_col = sizeRatio(A:numNz(), A.num_col_)
+    local A_nz_per_row = sizeRatio(A:numNz(), A.num_row_)
     local A_is_dense = A_nz_per_col > Hipo.kParallelNEnzPerColThresh or A_nz_per_row > Hipo.kParallelNEnzPerRowThresh
     local A_is_large = A.num_row_ > Hipo.kParallelNEsizeThresh or A.num_col_ > Hipo.kParallelNEsizeThresh
 
@@ -517,8 +529,8 @@ function FactorHighsSolver:setParallelAfterSymbolic()
 
         -- parallel_tree instead is chosen with a heuristic
 
-        local tree_speedup = S:flops() / S:critops()
-        local sn_size = S:size() / S:sn()
+        local tree_speedup = sizeRatio(S:flops(), S:critops())
+        local sn_size = sizeRatio(S:size(), S:sn())
 
         local enough_sn = S:sn() > Hipo.kParallelMinNumberSn
         local enough_flops = S:flops() > Hipo.kParallelLargeFlopsThresh

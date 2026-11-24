@@ -158,6 +158,7 @@ function M.Match_RM(ctrl, graph)
     -- Traverse the vertices and compute the matching
     cnvtxs, last_unmatched = 0, 0
     for pi = 0, nvtxs - 1 do
+        if pi % 64 == 63 then H.tick() end -- (the port's yield point)
         i = perm[pi]
 
         if match[i] == M.UNMATCHED then -- Unmatched
@@ -290,6 +291,7 @@ function M.Match_SHEM(ctrl, graph)
     -- Traverse the vertices and compute the matching
     cnvtxs, last_unmatched = 0, 0
     for pi = 0, nvtxs - 1 do
+        if pi % 64 == 63 then H.tick() end -- (the port's yield point)
         i = perm[pi]
 
         if match[i] == M.UNMATCHED then -- Unmatched
@@ -621,6 +623,7 @@ function M.CreateCoarseGraph(ctrl, graph, cnvtxs, match)
     cnvtxs = 0
     cnedges = 0
     for v = 0, nvtxs - 1 do
+        if v % 64 == 63 then H.tick() end -- (the port's yield point)
         u = match[v]
         if not (u < v) then
             -- take care of the vertices

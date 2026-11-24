@@ -158,7 +158,7 @@ end
 -- printf's %.17g, with the infinities and NaN as C99 prints them whatever
 -- the C library under string.format does
 local function g17(value)
-    if value ~= value then return "nan" end
+    if H.isnan(value) then return "nan" end
     if value == kHighsInf then return "inf" end
     if value == -kHighsInf then return "-inf" end
     return string_format("%.17g", value)
@@ -476,7 +476,7 @@ local function readMpsText(log_options, text, mxNumRow, mxNumCol, Astart, Aindex
         end
         if data[2] == objName then -- Cost
             colCost[colCost.n - 1] = data[0]
-        elseif data[0] ~= 0 then
+        elseif H.isnan(data[0]) or data[0] ~= 0 then -- (a NaN is != 0 in C++; the game's Lua has NaN == 0)
             local iRow = (rowIndex[data[2]] or 0) - 1
             if iRow >= 0 then
                 if rowType[iRow] ~= "N" or keep_n_rows ~= kKeepNRowsDeleteEntries() then
@@ -708,7 +708,7 @@ end
 -- a HighsInt, C++ leaves the result undefined: this is what the processors HiGHS is built for
 -- (x86-64) give, the smallest integer.
 local function toHighsInt(value)
-    if value ~= value or value >= 2147483648 or value <= -2147483649 then return -2147483648 end
+    if H.isnan(value) or value >= 2147483648 or value <= -2147483649 then return -2147483648 end
     if value >= 0 then return math_floor(value) end
     return -math_floor(-value)
 end

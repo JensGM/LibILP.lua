@@ -16,7 +16,8 @@ end
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
-local math_abs, math_max, math_min, math_ceil, math_floor = math.abs, math.max, math.min, math.ceil, math.floor
+local math_abs, math_ceil, math_floor = math.abs, math.ceil, math.floor
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable, getmetatable = setmetatable, getmetatable
 
 
@@ -147,11 +148,13 @@ function HPresolve:aggregateVarBounds()
     local numVarsLifted = 0
 
     for col = 0, model.num_col_ - 1 do
+        if col % 8 == 7 then H.tick() end -- (the port's yield point)
         -- skip deleted and binary columns (aggregate VLBs/VUBs on non-binary
         -- columns)
         if not (colDeleted[col] or self:isBinary(col)) then
             -- (`continue` in the C++ is a break out of this repeat ... until true block)
             repeat
+                H.tick() -- (the port's yield point)
                 -- clear vectors
                 vlbs:clear()
                 vubs:clear()
@@ -166,10 +169,10 @@ function HPresolve:aggregateVarBounds()
                 -- so tighten lb (ub) such that the standardized forms below imply the VLBs
                 -- (VUBs) exactly; the column bounds in the model are not changed
                 implications:getVlbs(col):for_each(function(binaryCol, vlb)
-                    if not colDeleted[binaryCol] then lb = math_max(lb, vlb:minValue()) end
+                    if not colDeleted[binaryCol] then lb = stdmax(lb, vlb:minValue()) end
                 end)
                 implications:getVubs(col):for_each(function(binaryCol, vub)
-                    if not colDeleted[binaryCol] then ub = math_min(ub, vub:maxValue()) end
+                    if not colDeleted[binaryCol] then ub = stdmin(ub, vub:maxValue()) end
                 end)
 
                 if model.integrality_[col] ~= HighsVarType.kContinuous then
@@ -259,7 +262,9 @@ function HPresolve:aggregateVarBounds()
 
                 -- clique cover (clears the covers, which stay empty without cliques)
                 cliquetable:cliqueCover(vlbsClique, vlbsCover)
+                H.tick() -- (the port's yield point)
                 cliquetable:cliqueCover(vubsClique, vubsCover)
+                H.tick() -- (the port's yield point)
 
                 local function mergeCliques(cover, boundsMap, baseBound, direction)
                     for c = 0, cover.n - 1 do

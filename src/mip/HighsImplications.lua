@@ -21,8 +21,8 @@
 --     f(row, col, val, value).
 --   * mipsolver.profiling_ (timers) is left out; so are the checks of
 --     HighsDebugSol, as in a HiGHS built without HIGHS_DEBUGSOL.
---   * pdqsort is a stable sort here (an insertion sort below 24 elements, which
---     is what pdqsort does there); std::partition is libstdc++'s algorithm.
+--   * pdqsort is H.pdqsort (HiGHS's own, ties in HiGHS's order);
+--     std::partition is libstdc++'s algorithm.
 local H = LibILP.highs
 
 local vec, vecPush, vecClear, vecResize = H.vec, H.vecPush, H.vecClear, H.vecResize
@@ -33,59 +33,13 @@ local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
 local setmetatable = setmetatable
 local math_floor, math_abs, math_max, math_min = math.floor, math.abs, math.max, math.min
+local stdmax, stdmin = H.stdmax, H.stdmin
+-- (the port's yield point in addImplication, addVUB and addVLB: the calls
+-- since the last one)
+local yieldWork = 0
 
 -- pdqsort(v.begin() + first, v.begin() + last, comp): see HighsCliqueTable.lua
-local function sortRange(v, first, last, comp)
-    local n = last - first
-    if n < 2 then return end
-    if n < 24 then
-        for cur = first + 1, last - 1 do
-            local tmp = v[cur]
-            if comp(tmp, v[cur - 1]) then
-                local sift = cur
-                repeat
-                    v[sift] = v[sift - 1]
-                    sift = sift - 1
-                until sift == first or not comp(tmp, v[sift - 1])
-                v[sift] = tmp
-            end
-        end
-        return
-    end
-    local buf = {}
-    local width = 1
-    while width < n do
-        local lo = first
-        while lo < last do
-            local mid = math_min(lo + width, last)
-            local hi = math_min(lo + 2 * width, last)
-            local i, j, k = lo, mid, 0
-            while i < mid and j < hi do
-                if comp(v[j], v[i]) then
-                    buf[k] = v[j]
-                    j = j + 1
-                else
-                    buf[k] = v[i]
-                    i = i + 1
-                end
-                k = k + 1
-            end
-            while i < mid do
-                buf[k] = v[i]
-                i = i + 1
-                k = k + 1
-            end
-            while j < hi do
-                buf[k] = v[j]
-                j = j + 1
-                k = k + 1
-            end
-            for t = 0, k - 1 do v[lo + t] = buf[t] end
-            lo = hi
-        end
-        width = width * 2
-    end
-end
+local function sortRange(v, first, last, comp) H.pdqsort(v, first, last, comp) end
 
 -- std::partition(v.begin() + first, v.begin() + last, pred): the position returned
 local function partition(v, first, last, pred)
@@ -149,13 +103,13 @@ end
 function VarBound:copy() return VarBound.new(self.coef, self.constant, self.origin) end
 
 function VarBound:minValue()
-    local m = math_min(self.coef, 0.0)
+    local m = stdmin(self.coef, 0.0)
     if math_abs(self.constant) >= kHighsInf or math_abs(m) >= kHighsInf then return self.constant + m end
     return (HighsCDouble.new(self.constant) + m):double()
 end
 
 function VarBound:maxValue()
-    local m = math_max(self.coef, 0.0)
+    local m = stdmax(self.coef, 0.0)
     if math_abs(self.constant) >= kHighsInf or math_abs(m) >= kHighsInf then return self.constant + m end
     return (HighsCDouble.new(self.constant) + m):double()
 end
@@ -187,7 +141,10 @@ end
 
 -- a vector of n new hash trees
 local function treeVec(v, n)
-    for i = 0, n - 1 do v[i] = HighsHashTree.new() end
+    for i = 0, n - 1 do
+        if i % 1024 == 1023 then H.tick() end -- (the port's yield point)
+        v[i] = HighsHashTree.new()
+    end
     for i = n, v.n - 1 do v[i] = nil end
     v.n = n
     return v
@@ -415,6 +372,7 @@ function HighsImplications:computeImplications(col, val)
 
     local kCliqueTable = H.HighsDomain.Reason.kCliqueTable
     for i = stackimplicstart, stackimplicend - 1 do
+        if (i - stackimplicstart) % 256 == 255 then H.tick() end -- (the port's yield point)
         if not (domchgreason[i].type == kCliqueTable and
                 (math_floor(domchgreason[i].index / 2) == col or numEntries >= maxEntries)) then
             vecPush(implics, domchgstack[i]:copy())
@@ -429,6 +387,7 @@ function HighsImplications:computeImplications(col, val)
     doBacktrack(changedend)
 
     for k = 0, origStackCopy.n - 1 do
+        if k % 64 == 63 then H.tick() end -- (the port's yield point)
         local implic = origStackCopy[k]
         if globaldomain:isBinary(implic.column) then self:recordTentativeCliques(val, implic) end
     end
@@ -447,6 +406,7 @@ function HighsImplications:computeImplications(col, val)
     clique[0] = CliqueVar.new(col, val)
 
     for i = binstart, safeImplicsEnd - 1 do
+        if (i - binstart) % 16 == 15 then H.tick() end -- (the port's yield point)
         if implics[i].boundtype == HighsBoundType.kLower then
             clique[1] = CliqueVar.new(implics[i].column, 0)
         else
@@ -463,6 +423,7 @@ function HighsImplications:computeImplications(col, val)
 
     -- store variable bounds derived from implications
     for i = 0, safeImplicsEnd - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local implic = implics[i]
         if implic.boundtype == HighsBoundType.kLower then
             if val == 1 then
@@ -496,6 +457,7 @@ function HighsImplications:computeImplications(col, val)
     local idx = 2 * col + val
     self.hasProbed[idx] = true
     for i = 0, safeImplicsEnd - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local implic = implics[i]
         local implication = Implication.new()
         if implic.boundtype == HighsBoundType.kLower then
@@ -546,10 +508,12 @@ function HighsImplications:getBestVub(col, lpSolution, bestUb, globaldom)
     end
 
     self.vubs[col]:for_each(function(vubCol, vub)
+        yieldWork = yieldWork + 1
+        if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
         if vub.coef == kHighsInf then return end
         if globaldom:isFixed(vubCol) then return end
         local vubval = col_value[vubCol] * vub.coef + vub.constant
-        local ubDist = math_max(0.0, vubval - col_value[col])
+        local ubDist = stdmax(0.0, vubval - col_value[col])
 
         local yDist = feastol + (vub.coef > 0 and 1 - col_value[vubCol] or col_value[vubCol])
         -- skip variable bound if the distance towards the variable bound constraint
@@ -619,10 +583,12 @@ function HighsImplications:getBestVlb(col, lpSolution, bestLb, globaldom)
     end
 
     self.vlbs[col]:for_each(function(vlbCol, vlb)
+        yieldWork = yieldWork + 1
+        if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
         if vlb.coef == -kHighsInf then return end
         if globaldom:isFixed(vlbCol) then return end
         local vlbval = col_value[vlbCol] * vlb.coef + vlb.constant
-        local lbDist = math_max(0.0, col_value[col] - vlbval)
+        local lbDist = stdmax(0.0, col_value[col] - vlbval)
 
         local yDist = feastol + (vlb.coef > 0 and col_value[vlbCol] or 1 - col_value[vlbCol])
 
@@ -735,18 +701,18 @@ function HighsImplications:runProbing(col, numReductions)
 
                 repeat
                     if implicationsDown[d].boundtype == HighsBoundType.kLower then
-                        lbDown = math_max(lbDown, implicationsDown[d].boundval)
+                        lbDown = stdmax(lbDown, implicationsDown[d].boundval)
                     else
-                        ubDown = math_min(ubDown, implicationsDown[d].boundval)
+                        ubDown = stdmin(ubDown, implicationsDown[d].boundval)
                     end
                     d = d + 1
                 until not (d < nimplicsdown and implicationsDown[d].column == implcol)
 
                 repeat
                     if implicationsUp[u].boundtype == HighsBoundType.kLower then
-                        lbUp = math_max(lbUp, implicationsUp[u].boundval)
+                        lbUp = stdmax(lbUp, implicationsUp[u].boundval)
                     else
-                        ubUp = math_min(ubUp, implicationsUp[u].boundval)
+                        ubUp = stdmin(ubUp, implicationsUp[u].boundval)
                     end
                     u = u + 1
                 until not (u < nimplicsup and implicationsUp[u].column == implcol)
@@ -762,8 +728,8 @@ function HighsImplications:runProbing(col, numReductions)
                         self.colsubstituted[implcol] = true
                         numReductions = numReductions + 1
                     elseif not mipdata:parallelLockActive() then
-                        local lb = math_min(lbDown, lbUp)
-                        local ub = math_max(ubDown, ubUp)
+                        local lb = stdmin(lbDown, lbUp)
+                        local ub = stdmax(ubDown, ubUp)
 
                         if lb > globaldomain.col_lower_[implcol] then
                             globaldomain:changeBound(HighsBoundType.kLower, implcol, lb,
@@ -793,14 +759,16 @@ end
 
 -- void addImplication(ImplIdx idx, HighsInt implCol, Implication implic): idx is 2 * col + val
 function HighsImplications:addImplication(idx, implCol, implic)
+    yieldWork = yieldWork + 1
+    if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
     local entry, inserted = self.implications[idx]:insert_or_get(implCol, implic:copy())
 
     if not inserted then
         local current = entry.value_
         if current.lb == -kHighsInf and implic.lb ~= -kHighsInf then self.numImplications = self.numImplications + 1 end
         if current.ub == kHighsInf and implic.ub ~= kHighsInf then self.numImplications = self.numImplications + 1 end
-        current.lb = math_max(implic.lb, current.lb)
-        current.ub = math_min(implic.ub, current.ub)
+        current.lb = stdmax(implic.lb, current.lb)
+        current.ub = stdmin(implic.ub, current.ub)
     else
         if implic.lb ~= -kHighsInf then self.numImplications = self.numImplications + 1 end
         if implic.ub ~= kHighsInf then self.numImplications = self.numImplications + 1 end
@@ -826,7 +794,7 @@ function HighsImplications:strengthenVarBound(vbnd, multiplier)
     local downaj = math_floor(-multiplier * vbnd.coef + kHighsTiny)
     local fj = -multiplier * vbnd.coef - downaj
     vbnd.constant = multiplier * downrhs
-    vbnd.coef = -multiplier * (downaj + math_max(fj - f0, 0.0) / (1.0 - f0))
+    vbnd.coef = -multiplier * (downaj + stdmax(fj - f0, 0.0) / (1.0 - f0))
 end
 
 function HighsImplications:rowModified(row)
@@ -854,6 +822,8 @@ function HighsImplications:addVUB(col, vubcol, vubcoef, vubconstant, colupperbou
     -- assume that VUBs do not have infinite coefficients and infinite constant
     -- terms since such VUBs effectively evaluate to NaN.
     if self:tooManyVarBounds() then return end
+    yieldWork = yieldWork + 1
+    if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
 
     local vub = VarBound.new(vubcoef, vubconstant, origin)
 
@@ -897,6 +867,8 @@ function HighsImplications:addVLB(col, vlbcol, vlbcoef, vlbconstant, collowerbou
     -- assume that VLBs do not have infinite coefficients and infinite constant
     -- terms since such VLBs effectively evaluate to NaN.
     if self:tooManyVarBounds() then return end
+    yieldWork = yieldWork + 1
+    if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
 
     local vlb = VarBound.new(vlbcoef, vlbconstant, origin)
 
@@ -935,6 +907,7 @@ function HighsImplications:reindexRows(nrows, newRowIndex)
     local rowToVarBounds = self.rowToVarBounds
 
     for col = 0, self.vlbs.n - 1 do
+        if col % 16 == 15 then H.tick() end -- (the port's yield point)
         self.vlbs[col]:for_each(function(vlbCol, vlb)
             if vlb.origin >= 0 then
                 vlb.origin = newRowIndex[vlb.origin]
@@ -974,7 +947,10 @@ function HighsImplications:rebuild(ncols, orig2reducedcol, orig2reducedrow)
     treeVec(self.vlbs, ncols)
     vecClear(self.dualFixProbingBinInds_)
     local flags = self.dualFixProbingBinFlags_
-    for i = 0, ncols - 1 do flags[i] = TentativeFixing.new() end
+    for i = 0, ncols - 1 do
+        if i % 1024 == 1023 then H.tick() end -- (the port's yield point)
+        flags[i] = TentativeFixing.new()
+    end
     for i = ncols, flags.n - 1 do flags[i] = nil end
     flags.n = ncols
     treeVec(self.rowToVarBounds, mipsolver:numRow())
@@ -985,6 +961,7 @@ function HighsImplications:rebuild(ncols, orig2reducedcol, orig2reducedrow)
     self.nextCleanupCall = mipsolver:numNonzero()
 
     for i = 0, oldncols - 1 do
+        if i % 4 == 3 then H.tick() end -- (the port's yield point)
         local newi = orig2reducedcol[i]
 
         if newi ~= -1 and mipdata.postSolveStack:isColLinearlyTransformable(newi) then
@@ -1035,6 +1012,7 @@ function HighsImplications:buildFrom(init)
     local numcol = self.mipsolver:numCol()
 
     for i = 0, numcol - 1 do
+        if i % 4 == 3 then H.tick() end -- (the port's yield point)
         init.vubs[i]:for_each(function(vubCol, vub)
             if not mipdata:getDomain():isBinary(vubCol) then return end
             self:addVUB(i, vubCol, vub.coef, vub.constant, vub.origin)
@@ -1071,6 +1049,7 @@ function HighsImplications:separateImpliedBounds(lpRelaxation, sol, cutpool, fea
 
         local fracints = lpRelaxation:getFractionalIntegers()
         for k = 0, fracints.n - 1 do
+            H.tick() -- (the port's yield point)
             local col = fracints[k].first
             if not (globaldom.col_lower_[col] ~= 0.0 or globaldom.col_upper_[col] ~= 1.0 or
                     (self:probedBefore(col, 0) and self:probedBefore(col, 1))) then
@@ -1109,6 +1088,7 @@ function HighsImplications:separateImpliedBounds(lpRelaxation, sol, cutpool, fea
 
     local fracints = lpRelaxation:getFractionalIntegers()
     for k = 0, fracints.n - 1 do
+        if k % 8 == 7 then H.tick() end -- (the port's yield point)
         local col = fracints[k].first
         -- skip non binary variables
         if not (globaldom.col_lower_[col] ~= 0.0 or globaldom.col_upper_[col] ~= 1.0) then
@@ -1174,6 +1154,8 @@ function HighsImplications:cleanupVarbounds(col)
     local delVbds = vec()
 
     self.vubs[col]:for_each(function(vubCol, vub)
+        yieldWork = yieldWork + 1
+        if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local redundant, infeasible = self:cleanupVub(col, vubCol, vub, ub)
         if redundant then vecPush(delVbds, vubCol) end
         if infeasible then return end
@@ -1184,6 +1166,8 @@ function HighsImplications:cleanupVarbounds(col)
     vecClear(delVbds)
 
     self.vlbs[col]:for_each(function(vlbCol, vlb)
+        yieldWork = yieldWork + 1
+        if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local redundant, infeasible = self:cleanupVlb(col, vlbCol, vlb, lb)
         if redundant then vecPush(delVbds, vlbCol) end
         if infeasible then return end
@@ -1284,7 +1268,10 @@ function HighsImplications:applyImplications(domain, col, val)
     local HighsBoundType = H.HighsBoundType
     local Reason = H.HighsDomain.Reason
     local kContinuous = H.HighsVarType.kContinuous
+    local visited = 0 -- (passes since the last yield point)
     local checkImplication = function(implcol, implic)
+        visited = visited + 1
+        if visited % 16 == 0 then H.tick() end -- (the port's yield point)
         if domain:isFixed(implcol) then return false end
         local isint = domain:variableType(implcol) ~= kContinuous
         -- Directly change bounds on all integer columns. Only change continuous

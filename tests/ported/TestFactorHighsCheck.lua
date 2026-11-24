@@ -72,7 +72,7 @@ local function metisReady() return H.metis and H.metis.METIS_NodeND and H.metis.
 local report = os.getenv("FACTORHIGHS_REPORT")
 local worst = {}
 local function note(kind, value)
-    if value ~= value then value = math.huge end
+    if LibILP.highs.isnan(value) then value = math.huge end
     if not worst[kind] or value > worst[kind] then worst[kind] = value end
 end
 

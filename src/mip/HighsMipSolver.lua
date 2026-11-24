@@ -51,10 +51,14 @@ local vec, vecNew, vecPush, vecPop, vecClear, vecCopy, vecResize =
     H.vec, H.vecNew, H.vecPush, H.vecPop, H.vecClear, H.vecCopy, H.vecResize
 local math_abs, math_max, math_min, math_floor, math_ceil, math_ldexp =
     math.abs, math.max, math.min, math.floor, math.ceil, math.ldexp
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable, type = setmetatable, type
 
--- std::numeric_limits<int64_t>::max(), as a double
-local kInt64Max = 9223372036854775807
+-- std::numeric_limits<int64_t>::max(), used as "no limit" (a dive's node limit, the LP
+-- iterations at which a worker stops): only compared with ==, ~=, <, <= and >= against counts
+-- and against itself, so an infinity behaves the same (a double cannot hold 2^63 - 1), as in
+-- HighsSearch.lua and HighsCliqueTable.lua
+local kInt64Max = math.huge
 
 -- A class or function of a file that may not be written yet, by its name in H
 local function need(name)
@@ -604,6 +608,7 @@ function HighsMipSolver:run()
                 end
                 local changedCols = mipdata_:getDomain():getChangedCols()
                 for k = 0, changedCols.n - 1 do
+                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
                     mipdata_.implications:cleanupVarbounds(changedCols[k])
                 end
 
@@ -667,7 +672,7 @@ function HighsMipSolver:run()
                 local treeWeight = currTreeWeight + mipdata_.pruned_treeweight
                 local currNodeEstim = numNodesLastCheck - mipdata_.num_nodes_before_run +
                     (nNodes - numNodesLastCheck) * (1.0 - treeWeight):double() /
-                    math_max((treeWeight - treeweightLastCheck):double(), mipdata_.epsilon)
+                    stdmax((treeWeight - treeweightLastCheck):double(), mipdata_.epsilon)
 
                 local doRestart = false
 
@@ -683,7 +688,10 @@ function HighsMipSolver:run()
                         gapReduction = oldGap / newGap
                     end
 
-                    if gapReduction < 1.0 + (0.05 / activeIntegerRatio) and
+                    -- (0 / 0 or inf / inf when both gaps are closed or both
+                    -- infinite: a NaN, for which C++'s `<` is false; tested
+                    -- first, as the game's Lua compares a NaN as true)
+                    if not H.isnan(gapReduction) and gapReduction < 1.0 + (0.05 / activeIntegerRatio) and
                         currNodeEstim >= activeIntegerRatio * 20 * (nNodes - mipdata_.num_nodes_before_run) then
                         hugeTree = true
                     else
@@ -957,7 +965,7 @@ function HighsMipSolver:run()
                     if not nextNode then
                         worker:getConflictPool():performAging()
                         -- HighsInt iterlimit = 10 * std::max(avgiter, mipdata_->avgrootlpiters);
-                        local iterlimit = math_floor(10 * math_max(avgiter, mipdata_.avgrootlpiters))
+                        local iterlimit = math_floor(10 * stdmax(avgiter, mipdata_.avgrootlpiters))
                         iterlimit = math_max(10000, iterlimit, math_floor((3 * mipdata_.firstrootlpiters) / 2))
                         worker:getLpRelaxation():setIterationLimit(iterlimit)
                         while true do
@@ -1112,6 +1120,7 @@ function HighsMipSolver:run()
                 local worker = mipdata_.workers[search_indices[k]]
                 if worker:getGlobalDomain():infeasible() then infeasible = true end
                 for p = 0, worker.processedNodes.n - 1 do
+                    if p % 16 == 15 then H.tick() end -- (the port's yield point)
                     local node_treeweight_pair = worker.processedNodes[p]
                     local node = node_treeweight_pair.first
                     local tmpTreeWeight = mipdata_.nodequeue:emplaceNode(node.domchgstack, node.branchings,
@@ -1127,14 +1136,14 @@ function HighsMipSolver:run()
             if infeasible then
                 mipdata_.nodequeue:clear()
                 mipdata_.pruned_treeweight:set(1.0)
-                mipdata_:updateLowerBound(math_min(kHighsInf, mipdata_.upper_bound))
+                mipdata_:updateLowerBound(stdmin(kHighsInf, mipdata_.upper_bound))
                 break
             end
 
             syncSolutions()
 
             if early_terminated_worker == -1 then
-                mipdata_:updateLowerBound(math_min(mipdata_.upper_bound, mipdata_.nodequeue:getBestLowerBound()))
+                mipdata_:updateLowerBound(stdmin(mipdata_.upper_bound, mipdata_.nodequeue:getBestLowerBound()))
             end
 
             limit_reached = mipdata_:checkLimits()
@@ -1171,12 +1180,12 @@ function HighsMipSolver:run()
             if mipdata_:getDomain():infeasible() then
                 mipdata_.nodequeue:clear()
                 mipdata_.pruned_treeweight:set(1.0)
-                mipdata_:updateLowerBound(math_min(kHighsInf, mipdata_.upper_bound))
+                mipdata_:updateLowerBound(stdmin(kHighsInf, mipdata_.upper_bound))
                 mipdata_:printDisplayLine()
                 break
             end
 
-            mipdata_:updateLowerBound(math_min(mipdata_.upper_bound, mipdata_.nodequeue:getBestLowerBound()))
+            mipdata_:updateLowerBound(stdmin(mipdata_.upper_bound, mipdata_.nodequeue:getBestLowerBound()))
             mipdata_:printDisplayLine()
 
             if mipdata_.nodequeue:empty() then break end
@@ -1194,7 +1203,7 @@ function HighsMipSolver:run()
             if infeasible then
                 mipdata_.nodequeue:clear()
                 mipdata_.pruned_treeweight:set(1.0)
-                mipdata_:updateLowerBound(math_min(kHighsInf, mipdata_.upper_bound))
+                mipdata_:updateLowerBound(stdmin(kHighsInf, mipdata_.upper_bound))
                 mipdata_:printDisplayLine()
                 break
             end
@@ -1276,13 +1285,13 @@ function HighsMipSolver:cleanupSolve()
     if mipdata_.objectiveFunction:isIntegral() then
         local rounded_lower_bound = math_ceil(mipdata_.lower_bound * mipdata_.objectiveFunction:integralScale() -
             mipdata_.feastol) / mipdata_.objectiveFunction:integralScale()
-        self.dual_bound_ = math_max(self.dual_bound_, rounded_lower_bound)
+        self.dual_bound_ = stdmax(self.dual_bound_, rounded_lower_bound)
     end
     self.dual_bound_ = self.dual_bound_ + self.model_.offset_
     self.primal_bound_ = mipdata_.upper_bound + self.model_.offset_
     self.node_count_ = mipdata_.num_nodes
     self.total_lp_iterations_ = mipdata_.total_lp_iterations
-    self.dual_bound_ = math_min(self.dual_bound_, self.primal_bound_)
+    self.dual_bound_ = stdmin(self.dual_bound_, self.primal_bound_)
     self.primal_dual_integral_ = mipdata_.primal_dual_integral.value
 
     -- adjust objective sense in case of maximization problem
@@ -1434,7 +1443,7 @@ function H.getGapString(gap_, primal_bound_, options_mip_)
 
         if options_mip_.mip_abs_gap > options_mip_.mip_feasibility_tolerance then
             gapTol = primal_bound_ == 0.0 and kHighsInf or
-                math_max(gapTol, options_mip_.mip_abs_gap / math_abs(primal_bound_))
+                stdmax(gapTol, options_mip_.mip_abs_gap / math_abs(primal_bound_))
         end
 
         if gapTol == 0.0 then

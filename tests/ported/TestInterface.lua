@@ -23,7 +23,7 @@ local ObjSense = H.ObjSense
 -- Equality of two values, tables compared entry by entry (vectors with their n).
 local function same(a, b)
     if type(a) ~= "table" or type(b) ~= "table" then
-        if a ~= a and b ~= b then return true end -- NaN
+        if LibILP.highs.isnan(a) and LibILP.highs.isnan(b) then return true end -- NaN
         return a == b
     end
     if getmetatable(a) and getmetatable(a) == getmetatable(b) and rawequal(a, b) then return true end
@@ -207,6 +207,20 @@ TEST_CASE("interface-names", "[interface]", function()
     CHECK(rawequal(highs.run, H.Highs.run))
     CHECK(type(highs.runAsync) == "function")
     CHECK(highs.inf == inf)
+end)
+
+-- the constants an addon needs for callbacks and for the status of a solution
+TEST_CASE("interface-constants", "[interface]", function()
+    for _, name in ipairs({ "kCallbackLogging", "kCallbackMipInterrupt", "kCallbackMipLogging",
+        "kCallbackMipSolution", "kCallbackMipImprovingSolution", "kCallbackSimplexInterrupt",
+        "kCallbackIpmInterrupt", "kSolutionStatusNone", "kSolutionStatusInfeasible",
+        "kSolutionStatusFeasible", "kHighsInf" }) do
+        CHECK(type(LibILP[name]) == "number" and LibILP[name] == H[name], name)
+    end
+    CHECK(LibILP.kCallbackMipInterrupt == 6 and LibILP.kCallbackMipLogging == 5)
+    CHECK(LibILP.kSolutionStatusFeasible == 2)
+    CHECK(rawequal(LibILP.HighsCallbackType, H.HighsCallbackType))
+    CHECK(rawequal(LibILP.SolutionStatus, H.SolutionStatus))
 end)
 
 ---------------------------------------------------------------------------------------------------
@@ -931,3 +945,67 @@ TEST_CASE("interface-runAsync-lp", "[interface]", function() solveLpAsync(nil) e
 
 -- without presolve: the simplex alone
 TEST_CASE("interface-runAsync-lp-no-presolve", "[interface]", function() solveLpAsync("off") end)
+
+-- A MIP solved with runAsync: onProgress carries the live node count, bounds, gap and share
+-- explored, which the info record has only at the end; a callback the user set gets exactly
+-- the calls it asked for, and is as it was after the run.
+local function solveMipAsync(userCallback)
+    requireInterface()
+    H.Interface.setClock(nil)
+    local h = LibILP.Highs.new()
+    h:setOptionValue("output_flag", false)
+    REQUIRE(h:readModel("tests/instances/flugpl.mps") == HighsStatus.kOk)
+    local interrupts, logs = 0, 0
+    local function callback(callback_type, message, data_out, data_in, user_data)
+        CHECK(user_data == "mine")
+        if callback_type == LibILP.kCallbackMipInterrupt then
+            interrupts = interrupts + 1
+            CHECK(data_out.mip_node_count >= 0)
+        elseif callback_type == LibILP.kCallbackLogging then
+            logs = logs + 1
+        end
+    end
+    if userCallback then
+        h:setCallback(callback, "mine")
+        if userCallback == "interrupt" then h:startCallback(LibILP.kCallbackMipInterrupt) end
+    end
+    local seen, last = 0, nil
+    local status, failure
+    local job = h:runAsync({ frameBudget = 0.002, onDone = function(s) status = s end,
+        onError = function(m) failure = m end,
+        onProgress = function(info)
+            if info.mip_node_count ~= nil and info.mip_node_count >= 0 then
+                seen = seen + 1
+                last = info
+            end
+        end })
+    local pumps = 0
+    while LibILP.pump(0.002) > 0 and pumps < 1000000 do pumps = pumps + 1 end
+    REQUIRE(failure == nil, failure)
+    CHECK(status == HighsStatus.kOk)
+    CHECK(h:getModelStatus() == H.HighsModelStatus.kOptimal)
+    CHECK(Approx(h:getInfo().objective_function_value, 1201500))
+    -- during the solve (the info record says -1 nodes until the end)
+    CHECK(seen > 0)
+    REQUIRE(last ~= nil)
+    CHECK(type(last.mip_dual_bound) == "number" and last.mip_dual_bound > -inf)
+    CHECK(type(last.mip_primal_bound) == "number" and type(last.mip_gap) == "number")
+    CHECK(type(last.explored) == "number" and last.explored >= 0 and last.explored <= 100)
+    CHECK(last.mip_dual_bound <= 1201500 + 1e-6)
+    -- the user's callback: called for what was started, not for what was not
+    if userCallback == "interrupt" then CHECK(interrupts > 0) else CHECK(interrupts == 0) end
+    CHECK(logs == 0)
+    -- the callback is as before the run
+    CHECK(rawget(h.callback_, "callbackActive") == nil and rawget(h.callback_, "callbackAction") == nil)
+    if userCallback then CHECK(h.callback_.user_callback == callback) else CHECK(h.callback_.user_callback == nil) end
+end
+
+TEST_CASE("interface-runAsync-mip-progress", "[interface]", function() solveMipAsync(nil) end)
+
+TEST_CASE("interface-runAsync-mip-progress-user-callback", "[interface]", function()
+    solveMipAsync("interrupt")
+end)
+
+TEST_CASE("interface-runAsync-mip-progress-callback-not-started", "[interface]", function()
+    solveMipAsync("set")
+end)

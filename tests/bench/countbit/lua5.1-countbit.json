@@ -1,0 +1,162 @@
+{
+ "bit_source": "loaded before bench.lua (for Lua 5.1: tests/bit51.lua, written in Lua)",
+ "count_bit": true,
+ "files_failed_to_load": [],
+ "finished": "2026-11-24T19:05:54Z",
+ "interpreter": "Lua 5.1 (PUC-Rio)",
+ "label": "lua5.1-countbit",
+ "load": [
+  {
+   "cpu": 0.200127,
+   "wall": 0.20511627197265625
+  }
+ ],
+ "load_cpu_median": 0.200127,
+ "load_wall_median": 0.20511627197265625,
+ "mem_after_load_kb": 8364.9658203125,
+ "mode": "sync",
+ "presolve": "default",
+ "problems": {
+  "cfl_medium_s1": {
+   "bit_calls": {
+    "band": 4033263,
+    "bnot": 83719,
+    "bor": 871979,
+    "bxor": 14705503,
+    "lshift": 1772762,
+    "rshift": 1722209
+   },
+   "cpu": 85.077712999999989,
+   "lp_iterations": 2447,
+   "mem_before_kb": 9445.33203125,
+   "mem_end_kb": 9445.0263671875,
+   "mem_peak_kb": 124050.3125,
+   "n": 1,
+   "nodes": 1,
+   "objective": 62817.669999999998,
+   "path": "tests/bench/models/cfl_medium_s1.mps",
+   "runs": [
+    {
+     "bit_calls": {
+      "band": 4033263,
+      "bnot": 83719,
+      "bor": 871979,
+      "bxor": 14705503,
+      "lshift": 1772762,
+      "rshift": 1722209
+     },
+     "cpu": 85.077712999999989,
+     "lp_iterations": 2447,
+     "mem_before_kb": 9445.33203125,
+     "mem_end_kb": 9445.0263671875,
+     "mem_peak_kb": 124050.3125,
+     "mip_gap": 1.158266076118937e-16,
+     "nodes": 1,
+     "objective": 62817.669999999998,
+     "read_status": 0,
+     "started": "2026-11-24T20:04:27",
+     "status": "Optimal",
+     "wall": 87.309854507446289
+    }
+   ],
+   "status": "Optimal",
+   "wall": 87.309854507446289
+  },
+  "lot_small_s3": {
+   "bit_calls": {
+    "band": 1542943,
+    "bnot": 70015,
+    "bor": 729188,
+    "bxor": 15559195,
+    "lshift": 677052,
+    "rshift": 629790
+   },
+   "cpu": 139.58302900000001,
+   "lp_iterations": 4669,
+   "mem_before_kb": 8788.6640625,
+   "mem_end_kb": 8789.0458984375,
+   "mem_peak_kb": 83666.05078125,
+   "n": 1,
+   "nodes": 9,
+   "objective": -19796,
+   "path": "tests/bench/models/lot_small_s3.mps",
+   "runs": [
+    {
+     "bit_calls": {
+      "band": 1542943,
+      "bnot": 70015,
+      "bor": 729188,
+      "bxor": 15559195,
+      "lshift": 677052,
+      "rshift": 629790
+     },
+     "cpu": 139.58302900000001,
+     "lp_iterations": 4669,
+     "mem_before_kb": 8788.6640625,
+     "mem_end_kb": 8789.0458984375,
+     "mem_peak_kb": 83666.05078125,
+     "mip_gap": 9.9226394942727517e-05,
+     "nodes": 9,
+     "objective": -19796,
+     "read_status": 0,
+     "started": "2026-11-24T20:02:05",
+     "status": "Optimal",
+     "wall": 141.88806796073914
+    }
+   ],
+   "status": "Optimal",
+   "wall": 141.88806796073914
+  },
+  "lseu": {
+   "bit_calls": {
+    "band": 1623285,
+    "bnot": 4201,
+    "bor": 50418,
+    "bxor": 2972569,
+    "lshift": 721918,
+    "rshift": 722041
+   },
+   "cpu": 37.411453999999999,
+   "lp_iterations": 1669,
+   "mem_before_kb": 8663.8310546875,
+   "mem_end_kb": 8674.3173828125,
+   "mem_peak_kb": 58968.974609375,
+   "n": 1,
+   "nodes": 9,
+   "objective": 1119.9999999999998,
+   "path": "tests/instances/lseu.mps",
+   "runs": [
+    {
+     "bit_calls": {
+      "band": 1623285,
+      "bnot": 4201,
+      "bor": 50418,
+      "bxor": 2972569,
+      "lshift": 721918,
+      "rshift": 722041
+     },
+     "cpu": 37.411453999999999,
+     "lp_iterations": 1669,
+     "mem_before_kb": 8663.8310546875,
+     "mem_end_kb": 8674.3173828125,
+     "mem_peak_kb": 58968.974609375,
+     "mip_gap": 0,
+     "nodes": 9,
+     "objective": 1119.9999999999998,
+     "read_status": 0,
+     "started": "2026-11-24T20:01:27",
+     "status": "Optimal",
+     "wall": 37.757536649703979
+    }
+   ],
+   "status": "Optimal",
+   "wall": 37.757536649703979
+  }
+ },
+ "sample_every": 64,
+ "sample_memory": true,
+ "shim": [],
+ "started": "2026-11-24T19:01:27Z",
+ "tick_sites": 231,
+ "version": "Lua 5.1"
+}

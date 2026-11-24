@@ -32,6 +32,8 @@
 --
 -- SOLVE_CATCH_CALL, which in C++ catches an exception of a solver and makes it the model status
 -- kSolveError or kMemoryLimit, is the plain call: no solver code runs inside pcall (PORTING.md).
+-- The exception IPX throws when BASICLU cannot be initialised (no rows) is returned by solveLpIpx
+-- as a further value, and handled here as the catch does.
 -- The profiling clocks are started and stopped only if the solver object has a HighsProfiling.
 local H = LibILP.highs
 
@@ -175,7 +177,14 @@ function H.solveLp(solver_object, message)
                 return_status = H.interpretCallStatus(options.log_options, call_status, return_status, "solveLpHipo")
             elseif use_ipx then
                 -- Use IPX to solve the LP
-                call_status = need("solveLpIpx")(solver_object)
+                local exception
+                call_status, exception = need("solveLpIpx")(solver_object)
+                if exception then
+                    -- the catch of SOLVE_CATCH_CALL(solveLpIpx(solver_object), "IPX")
+                    solver_object.model_status_ = H.handleExceptionIsOom(options.log_options, "IPX", exception) and
+                        H.HighsModelStatus.kMemoryLimit or H.HighsModelStatus.kSolveError
+                    call_status = H.HighsStatus.kError
+                end
                 return_status = H.interpretCallStatus(options.log_options, call_status, return_status, "solveLpIpx")
             end
         else
@@ -487,6 +496,7 @@ function H.assessExcessiveObjectiveBoundScaling(options, model, user_scale_data)
     local num_continuous_variable = 0
     local num_noncontinuous_variable = 0
     for iCol = 0, lp.num_col_ - 1 do
+        if iCol % 256 == 255 then H.tick() end -- (the port's yield point)
         if is_mip and lp.integrality_[iCol] ~= HighsVarType.kContinuous then
             min_noncontinuous_col_cost, max_noncontinuous_col_cost = assessFiniteNonzero(lp.col_cost_[iCol],
                 min_noncontinuous_col_cost, max_noncontinuous_col_cost)

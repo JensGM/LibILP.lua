@@ -26,7 +26,7 @@ local function need(name)
     return found
 end
 
-local function isfinite(x) return x == x and x ~= inf and x ~= -inf end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
 local HighsMipSolverData = H.HighsMipSolverData or {}
 H.HighsMipSolverData = HighsMipSolverData
@@ -54,6 +54,7 @@ function HighsMipSolverData:feasibilityJump()
         --[[ violationTolerance = ]] feastol)
 
     for col = 0, model.num_col_ - 1 do
+        if col % 64 == 63 then H.tick() end -- (the port's yield point)
         local lower = model.col_lower_[col]
         local upper = model.col_upper_[col]
 
@@ -66,8 +67,9 @@ function HighsMipSolverData:feasibilityJump()
             upper = math_floor(upper + feastol)
         end
 
-        local legal_bounds = lower <= upper and lower < kHighsInf and upper > -kHighsInf and lower == lower and
-            upper == upper
+        -- (the two std::isnan tests first, so that no NaN is compared)
+        local legal_bounds = not H.isnan(lower) and not H.isnan(upper) and lower <= upper and lower < kHighsInf and
+            upper > -kHighsInf
         if not legal_bounds then
             need("highsLogUser")(log_options, H.HighsLogType.kInfo,
                 "HighsMipSolverData::feasibilityJump() has detected " ..
@@ -80,7 +82,7 @@ function HighsMipSolverData:feasibilityJump()
 
         local initial_assignment = 0.0
         if use_incumbent and isfinite(incumbent[col]) then
-            initial_assignment = math_max(lower, math_min(upper, incumbent[col]))
+            initial_assignment = H.stdmax(lower, H.stdmin(upper, incumbent[col]))
         else
             if isfinite(lower) then
                 initial_assignment = lower
@@ -93,8 +95,10 @@ function HighsMipSolverData:feasibilityJump()
 
     local a_matrix = need("HighsSparseMatrix").new()
     a_matrix:createRowwise(model.a_matrix_)
+    H.tick() -- (the port's yield point)
 
     for row = 0, model.num_row_ - 1 do
+        if row % 32 == 31 then H.tick() end -- (the port's yield point)
         local hasFiniteLower = isfinite(model.row_lower_[row])
         local hasFiniteUpper = isfinite(model.row_upper_[row])
         if hasFiniteLower or hasFiniteUpper then

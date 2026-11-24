@@ -35,8 +35,7 @@ local NewtonDir = Hipo.NewtonDir
 local vecSet = Hipo.vecSet
 
 -- std::max and std::min, which differ from math.max and math.min when one argument is nan
-local function math_max(a, b) if a < b then return b end return a end
-local function math_min(a, b) if b < a then return b end return a end
+local math_max, math_min = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 
 local kEpsilon = 2.220446049250313e-16 -- std::numeric_limits<double>::epsilon()
 
@@ -432,6 +431,7 @@ end
 function Solver:solveNewtonSystem(delta)
     local it_, info_ = self.it_, self.info_
     self:solve6x6(delta, it_.res)
+    H.tick() -- (the port's yield point)
     local terminate = info_.error ~= 0
 
     if not terminate then
@@ -985,6 +985,7 @@ function Solver:centralityCorrectors()
 
     local cor = 0
     while cor < self.info_.correctors do
+        H.tick() -- (the port's yield point)
         self:residualsMcc()
 
         local corrector = NewtonDir.new(self.m_, self.n_)
@@ -1051,6 +1052,7 @@ function Solver:bestWeight(delta, corrector, wp, wd)
 
     -- for each weight, compute stepsizes and save best ones
     while w <= 1.0 do
+        H.tick() -- (the port's yield point)
         local ap, ad = self:stepsToBoundary(delta, corrector, w)
         if ap > alpha_p then
             alpha_p = ap
@@ -1317,8 +1319,11 @@ function Solver:chooseNumberOfCorrectors()
         -- empirically.
         local alpha = 1.0 / 112.0
 
-        local ratio = alpha * fact_effort / solv_effort
-        if ratio ~= ratio then ratio = 0 end
+        -- if (std::isnan(ratio)) ratio = 0: the ratio is a NaN only as 0 / 0
+        -- (both efforts are counts), tested before it is made, as the game's
+        -- Lua does not compare a NaN reliably
+        local ratio = 0
+        if not (fact_effort == 0 and solv_effort == 0) then ratio = alpha * fact_effort / solv_effort end
 
         -- At each ipm iteration, there are up to (1+k) directions computed, where
         -- k is the number of correctors. Each direction requires up (1+f) solves,
@@ -1396,21 +1401,25 @@ function Solver:refine(delta)
 
     -- compute the residuals of the linear system in it_->ires
     it_:residuals6x6(delta)
+    H.tick() -- (the port's yield point)
 
     local omega = self:computeOmega(delta)
 
     local old_omega = 0
 
     for iter = 0, Hipo.kRefineMaxIter - 1 do
+        H.tick() -- (the port's yield point)
         if omega < Hipo.kRefineTol then break end
 
         correction:clear()
         self:solve6x6(correction, it_.ires)
+        H.tick() -- (the port's yield point)
 
         temp:assign(delta)
         temp:add(correction)
 
         it_:residuals6x6(temp)
+        H.tick() -- (the port's yield point)
 
         old_omega = omega
 
@@ -1431,7 +1440,9 @@ end
 
 -- double& omega1, double& omega2 are read and written: returns omega1, omega2
 local function updateOmega(tau, omega1, omega2, num, den1, den2, den3)
-    if den1 + den2 > tau then
+    -- (a NaN sum or tau: C++'s `>` is false; tested first, as the game's Lua
+    -- compares a NaN as true)
+    if not H.isnan(den1 + den2) and not H.isnan(tau) and den1 + den2 > tau then
         local omega = num / (den1 + den2)
         omega1 = math_max(omega1, omega)
     else

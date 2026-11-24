@@ -16,7 +16,8 @@ local vec, vecPush, vecResize = H.vec, H.vecPush, H.vecResize
 local HighsCDouble = H.HighsCDouble
 local HighsDomainChange = H.HighsDomainChange
 local kHighsInf = H.kHighsInf
-local math_abs, math_max, math_min, math_floor, math_frexp = math.abs, math.max, math.min, math.floor, math.frexp
+local math_abs, math_min, math_floor, math_frexp = math.abs, math.min, math.floor, math.frexp
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable = setmetatable
 
 -- enum class HighsBoundType { kLower, kUpper } (mip/HighsDomainChange.lua)
@@ -196,11 +197,12 @@ function HighsRedcostFixing.propagateRedCost(mipsolver, localdomain, globaldom, 
     -- the comparisons with gap are those of double(gap)
     local gapd = gap:double()
 
-    local tolerance = math_max(10 * mipdata.feastol, mipdata.epsilon * gapd)
+    local tolerance = stdmax(10 * mipdata.feastol, mipdata.epsilon * gapd)
 
     local boundChanges = vec()
     local integral_cols = mipdata.integral_cols
     for k = 0, integral_cols.n - 1 do
+        if k % 16 == 15 then H.tick() end -- (the port's yield point)
         local col = integral_cols[k]
         -- lpobj + (col - bnd) * redcost <= cutoffbound
         -- (col - bnd) * redcost <= gap
@@ -252,6 +254,7 @@ function HighsRedcostFixing.propagateRedCost(mipsolver, localdomain, globaldom, 
 
             local oldNumConflicts = conflictpool:getNumConflicts()
             for i = 0, boundChanges.n - 1 do
+                H.tick() -- (the port's yield point)
                 local domchg = boundChanges[i]
                 if not localdomain:isActive(domchg) then
                     localdomain:conflictAnalyzeReconvergence(domchg, inds, vals, inds.n, rhs, conflictpool, globaldom,
@@ -336,7 +339,7 @@ function HighsRedcostFixing:addRootRedcost(mipsolver, lpredcost, lpobjective)
     -- no room for the integer arithmetic in findLurkingBounds and are not
     -- exact integers in double precision (kHighsInvMacheps)
     local kHighsIInf = H.kHighsIInf
-    local maxBound = math_min(kHighsIInf, H.kHighsInvMacheps)
+    local maxBound = stdmin(kHighsIInf, H.kHighsInvMacheps)
 
     -- lambda for finding lurking bounds
     local function findLurkingBounds(col, direction, inputBound, inputOtherBound, lpObjective, redCost, maxNumSteps,
@@ -370,6 +373,7 @@ function HighsRedcostFixing:addRootRedcost(mipsolver, lpredcost, lpobjective)
 
         local lurkingBound = bound
         while direction * lurkingBound <= direction * lastBound do
+            H.tick() -- (the port's yield point)
             local fracBound = lurkingBound - bound + shift
             local requiredCutoffBound = fracBound * redCost + lpObjective
             if not (requiredCutoffBound < mipdata.lower_bound + mipdata.feastol) then
@@ -401,6 +405,7 @@ function HighsRedcostFixing:addRootRedcost(mipsolver, lpredcost, lpobjective)
     end
 
     for k = 0, integral_cols.n - 1 do
+        if k % 8 == 7 then H.tick() end -- (the port's yield point)
         local col = integral_cols[k]
         local lb = mipdata:getDomain().col_lower_[col]
         local ub = mipdata:getDomain().col_upper_[col]

@@ -42,7 +42,7 @@ local table_sort = table.sort
 local vec, vecNew, vecCopy, vecPush, vecClear, vecResize = H.vec, H.vecNew, H.vecCopy, H.vecPush, H.vecClear,
     H.vecResize
 local isfinite, max, min = Ipx.isfinite, Ipx.max, Ipx.min
-local function isinf(x) return x == huge or x == -huge end
+local isinf = H.isinf -- (NaN-safe in the game: util/HighsVec)
 
 local Model = {}
 Model.__index = Model
@@ -109,7 +109,9 @@ function Model:Load(control, num_constr, num_var, Ap, Ai, Ax, rhs, constr_type, 
     control:hLog() -- (Input: the numbers of variables, constraints and entries)
     self:PrintCoefficientRange(control)
 
+    H.tick() -- (the port's yield point; also between the steps below)
     self:ScaleModel(control)
+    H.tick()
 
     -- Make an automatic decision for dualization if not specified by user.
     local dualize = control:dualize()
@@ -129,9 +131,11 @@ function Model:Load(control, num_constr, num_var, Ap, Ai, Ax, rhs, constr_type, 
     else
         self:LoadPrimal()
     end
+    H.tick()
 
     self.A_:clear()
     self.AIt_ = Ipx.Transpose(self.AI_)
+    H.tick()
     self:FindDenseColumns()
     self.norm_c_ = Ipx.Infnorm(self.c_)
     self.norm_bounds_ = Ipx.Infnorm(self.b_)
@@ -850,6 +854,7 @@ function Model:EquilibrateMatrix()
     local colmax, rowmax = vecNew(n, 0.0), vecNew(m, 0.0)
 
     for round = 0, maxround - 1 do
+        H.tick() -- (the port's yield point; also before the rescaling below)
         -- Compute infinity norm of each row and column.
         for i = 0, m - 1 do rowmax[i] = 0.0 end
         for j = 0, n - 1 do
@@ -880,6 +885,7 @@ function Model:EquilibrateMatrix()
             end
         end
         if not out_of_range then break end
+        H.tick()
         -- Rescale A.
         for j = 0, n - 1 do
             for p = Ap[j], Ap[j + 1] - 1 do

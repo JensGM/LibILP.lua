@@ -55,6 +55,7 @@ function M.Compute2WayPartitionParams(ctrl, graph)
     -- Compute the required info for refinement
     nbnd, mincut = 0, 0
     for i = 0, nvtxs - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         istart = xadj[i]
         iend = xadj[i + 1]
 

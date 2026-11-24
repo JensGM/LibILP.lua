@@ -20,7 +20,8 @@ local kHighsInf = H.kHighsInf
 local kHighsTiny = H.kHighsTiny
 local HighsCDouble = H.HighsCDouble
 local HighsHashTable = H.HighsHashTable
-local math_abs, math_max, math_frexp = math.abs, math.max, math.frexp
+local math_abs, math_frexp = math.abs, math.frexp
+local stdmax = H.stdmax
 local setmetatable = setmetatable
 
 local function class(name)
@@ -95,6 +96,7 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
         end
     end
 
+    H.tick() -- (the port's yield point)
     local colSubstitutions = vec()
     for k = 0, lp.num_col_ - 1 do colSubstitutions[k] = { first = -1, second = 0.0 } end
     colSubstitutions.n = lp.num_col_
@@ -139,6 +141,7 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
     -- path an orientation and avoid this situation. For each aggregation of rows
     -- the cut generation will try the reversed orientation in any case too.
 
+    H.tick() -- (the port's yield point)
     local inArcRows = vec()
     local colInArcs = vec()
     local outArcRows = vec()
@@ -189,7 +192,9 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
     -- std::vector<std::pair<std::vector<HighsInt>, std::vector<double>>>
     local aggregatedPath = vec()
     local scales = {}
+    H.tick() -- (the port's yield point)
     for i = 0, lp.num_row_ - 1 do
+        if i % 8 == 7 then H.tick() end -- (the port's yield point)
         local usable = true
         local t = rowtype[i]
         if t == RowType.kUnusuable then
@@ -285,6 +290,7 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
                 vecClear(aggregatedPath)
 
                 while currPathLen ~= maxPathLen do
+                    H.tick() -- (the port's yield point)
                     lpAggregator:getCurrentAggregation(baseRowInds, baseRowVals, false)
                     local baseRowLen = baseRowInds.n
                     local addedSubstitutionRows = false
@@ -413,7 +419,7 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
                             break
                         end
 
-                        delta = math_max(math_abs(rhs[k]), delta)
+                        delta = stdmax(math_abs(rhs[k]), delta)
 
                         local pathInds, pathVals = aggregatedPath[k].first, aggregatedPath[k].second
                         local len = pathInds.n
@@ -425,10 +431,10 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
                                 vecPush(solval, tmpSolval[j])
                                 vecPush(upper, tmpUpper[j])
                                 vecPush(isIntegral, lpRelaxation:isColIntegral(index))
-                                if isIntegral[isIntegral.n - 1] then delta = math_max(math_abs(pathVals[j]), delta) end
+                                if isIntegral[isIntegral.n - 1] then delta = stdmax(math_abs(pathVals[j]), delta) end
                                 pos.value_ = inds.n
                             else
-                                if isIntegral[pos.value_ - 1] then delta = math_max(math_abs(pathVals[j]), delta) end
+                                if isIntegral[pos.value_ - 1] then delta = stdmax(math_abs(pathVals[j]), delta) end
                             end
                         end
                     end
@@ -465,11 +471,11 @@ function HighsPathSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
                                 local gj = pathVals[j] * scale
 
                                 if not isIntegral[ii] then
-                                    cutVals[ii] = math_max(cutVals[ii], gj)
+                                    cutVals[ii] = stdmax(cutVals[ii], gj)
                                 else
                                     local gjdown = math.floor(gj)
                                     local hj = gj - gjdown
-                                    maxFrac[ii] = math_max(maxFrac[ii], hj)
+                                    maxFrac[ii] = stdmax(maxFrac[ii], hj)
                                     downSum[ii]:add(fDiff * gjdown)
                                     fSum[ii]:add(fDiff)
 

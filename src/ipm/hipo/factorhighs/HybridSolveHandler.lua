@@ -245,8 +245,10 @@ function HybridSolveHandler:processForwardTask(task, x, xo)
     end
 
     for s = 0, list.n - 1 do
+        if s % 8 == 7 then H.tick() end -- (the port's yield point)
         self:processForwardSn(list[s], x, xo, self.parallel_gemv_workspace_[task], task, end_col_in_task)
     end
+    H.tick() -- (the port's yield point)
 end
 
 function HybridSolveHandler:forwardSolve(x, xo)
@@ -269,6 +271,7 @@ function HybridSolveHandler:forwardSolve(x, xo)
         end
     else
         for sn = 0, S_:sn() - 1 do
+            if sn % 8 == 7 then H.tick() end -- (the port's yield point)
             self:processForwardSn(sn, x, xo, self.serial_gemv_workspace_)
         end
     end
@@ -389,9 +392,11 @@ end
 function HybridSolveHandler:processBackwardTask(task, x, xo)
     local list = self.S_:schedule().sn_per_task[task]
     for s = list.n - 1, 0, -1 do
+        if s % 8 == 7 then H.tick() end -- (the port's yield point)
         local sn = list[s]
         self:processBackwardSn(sn, x, xo, self.parallel_gemv_workspace_[task])
     end
+    H.tick() -- (the port's yield point)
 
     -- wait for children to complete (tg.spawn of each child, then tg.taskWait(): in order)
     local child = self.first_child_[task]
@@ -416,6 +421,7 @@ function HybridSolveHandler:backwardSolve(x, xo)
         end
     else
         for sn = S_:sn() - 1, 0, -1 do
+            if sn % 8 == 7 then H.tick() end -- (the port's yield point)
             self:processBackwardSn(sn, x, xo, self.serial_gemv_workspace_)
         end
     end
@@ -509,6 +515,7 @@ function HybridSolveHandler:diagSolve(x, xo)
     -- options_.parallel_diag: highs::parallel::for_each over the supernodes,
     -- which on one thread is this loop
     for sn = 0, self.S_:sn() - 1 do
+        if sn % 16 == 15 then H.tick() end -- (the port's yield point)
         self:processDiagSn(sn, x, xo)
     end
 end

@@ -372,10 +372,13 @@ local function dgemm(nota, notb, m, n, k, alpha, a, ao, lda, b, bo, ldb, beta, c
         end
         return
     end
+    local work = 0 -- (for the port's yield point: the products done since the last tick)
     if notb then
         if nota then
             -- Form C := alpha*A*B + beta*C.
             for j = 0, n - 1 do
+                work = work + m * k
+                if work >= 32768 then work = 0; H.tick() end -- (the port's yield point)
                 local ccol = co + j * ldc
                 if beta == 0 then
                     for i = 0, m - 1 do c[ccol + i] = 0 end
@@ -393,6 +396,8 @@ local function dgemm(nota, notb, m, n, k, alpha, a, ao, lda, b, bo, ldb, beta, c
         else
             -- Form C := alpha*A'*B + beta*C
             for j = 0, n - 1 do
+                work = work + m * k
+                if work >= 32768 then work = 0; H.tick() end -- (the port's yield point)
                 local bcol, ccol = bo + j * ldb, co + j * ldc
                 for i = 0, m - 1 do
                     local temp = 0
@@ -412,6 +417,8 @@ local function dgemm(nota, notb, m, n, k, alpha, a, ao, lda, b, bo, ldb, beta, c
         if nota then
             -- Form C := alpha*A*B' + beta*C
             for j = 0, n - 1 do
+                work = work + m * k
+                if work >= 32768 then work = 0; H.tick() end -- (the port's yield point)
                 local ccol = co + j * ldc
                 if beta == 0 then
                     for i = 0, m - 1 do c[ccol + i] = 0 end
@@ -429,6 +436,8 @@ local function dgemm(nota, notb, m, n, k, alpha, a, ao, lda, b, bo, ldb, beta, c
         else
             -- Form C := alpha*A'*B' + beta*C
             for j = 0, n - 1 do
+                work = work + m * k
+                if work >= 32768 then work = 0; H.tick() end -- (the port's yield point)
                 local ccol = co + j * ldc
                 for i = 0, m - 1 do
                     local temp = 0
@@ -530,10 +539,13 @@ local function dtrsm(lside, upper, nota, nounit, m, n, alpha, a, ao, lda, b, bo,
         end
         return
     end
+    local work = 0 -- (for the port's yield point: the products done since the last tick)
     if lside then
         if nota then
             -- Form B := alpha*inv( A )*B.
             for j = 0, n - 1 do
+                work = work + m * m
+                if work >= 65536 then work = 0; H.tick() end -- (the port's yield point)
                 local bcol = bo + j * ldb
                 if alpha ~= 1 then
                     for i = 0, m - 1 do b[bcol + i] = alpha * b[bcol + i] end
@@ -563,6 +575,8 @@ local function dtrsm(lside, upper, nota, nounit, m, n, alpha, a, ao, lda, b, bo,
         else
             -- Form B := alpha*inv( A' )*B.
             for j = 0, n - 1 do
+                work = work + m * m
+                if work >= 65536 then work = 0; H.tick() end -- (the port's yield point)
                 local bcol = bo + j * ldb
                 if upper then
                     for i = 0, m - 1 do
@@ -593,6 +607,8 @@ local function dtrsm(lside, upper, nota, nounit, m, n, alpha, a, ao, lda, b, bo,
             local j0, j1, step = 0, n - 1, 1
             if not upper then j0, j1, step = n - 1, 0, -1 end
             for j = j0, j1, step do
+                work = work + m * n
+                if work >= 32768 then work = 0; H.tick() end -- (the port's yield point)
                 local bcol = bo + j * ldb
                 local acol = ao + j * lda
                 if alpha ~= 1 then

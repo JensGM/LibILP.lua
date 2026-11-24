@@ -14,7 +14,7 @@ local math_abs, math_sqrt = math.abs, math.sqrt
 local INFINITY = math.huge
 local kHighsInf = H.kHighsInf
 
-local function stdmax(a, b) if a < b then return b end return a end
+local stdmax = H.stdmax -- (NaN-safe in the game: util/HighsVec)
 
 local Scaling = {}
 Scaling.__index = Scaling

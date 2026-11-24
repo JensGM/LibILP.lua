@@ -78,6 +78,7 @@ function M.FM_2WayCutRefine(ctrl, graph, ntpwgts, niter)
 
         nswaps = 0
         while nswaps < nvtxs do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             from = (tpwgts[0] - pwgts[0] < tpwgts[1] - pwgts[1] and 0 or 1)
             to = (from + 1) % 2
 
@@ -151,6 +152,7 @@ function M.FM_2WayCutRefine(ctrl, graph, ntpwgts, niter)
         end
         nswaps = nswaps - 1
         while nswaps > mincutorder do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             higain = swaps[nswaps]
 
             where[higain] = (where[higain] + 1) % 2
@@ -278,6 +280,7 @@ function M.FM_Mc2WayCutRefine(ctrl, graph, ntpwgts, niter)
 
         nswaps = 0
         while nswaps < nvtxs do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             from, cnum = M.SelectQueue(graph, ctrl.pijbm, ubfactors, queues)
 
             to = (from + 1) % 2
@@ -359,6 +362,7 @@ function M.FM_Mc2WayCutRefine(ctrl, graph, ntpwgts, niter)
         end
         nswaps = nswaps - 1
         while nswaps > mincutorder do
+            if nswaps % 32 == 31 then H.tick() end -- (the port's yield point)
             higain = swaps[nswaps]
 
             where[higain] = (where[higain] + 1) % 2

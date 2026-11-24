@@ -26,8 +26,8 @@ local HighsHashHelpers = H.HighsHashHelpers
 local u64 = H.u64
 local kHighsInf = H.kHighsInf
 local math_max, math_abs, math_sqrt, math_floor = math.max, math.abs, math.sqrt, math.floor
+local stdmax = H.stdmax
 local setmetatable = setmetatable
-local table_sort = table.sort
 
 --------------------------------------------------------------------------
 -- struct HighsCutSet
@@ -284,6 +284,7 @@ function HighsCutPool:performAging()
     end
 
     for i = 0, cutIndexEnd - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         local skip = false
         -- Catch buffered changes (should only occur in parallel case)
         if numLps_[i] > 0 and ages_[i] >= 0 then
@@ -352,18 +353,10 @@ local function efficaciousBefore(a, b, size)
     return a.second > b.second
 end
 
--- sorts v[first .. last - 1] by the strict order before(a, b); the
--- comparators of HiGHS's pdqsort calls here are total orders, so any
--- correct sort gives the same result
-local sortTmp = {}
-local function sortRange(v, first, last, before)
-    local m = last - first
-    for i = 1, m do sortTmp[i] = v[first + i - 1] end
-    for i = m + 1, #sortTmp do sortTmp[i] = nil end
-    table_sort(sortTmp, before)
-    for i = 1, m do v[first + i - 1] = sortTmp[i] end
-    for i = 1, m do sortTmp[i] = nil end
-end
+-- sorts v[first .. last - 1] by the strict order before(a, b): HiGHS's own
+-- pdqsort (H.pdqsort, in Lua so that a long sort can give the frame back;
+-- a table.sort comparator cannot yield), as the C++ calls it
+local function sortRange(v, first, last, before) H.pdqsort(v, first, last, before) end
 HighsCutPool.sortRange = sortRange
 
 -- void separate(const std::vector<double>& sol, const HighsDomain& domprop,
@@ -389,6 +382,7 @@ function HighsCutPool:separate(sol, domain, cutset, feastol, cutpools, thread_sa
     end
 
     for i = 0, nrows - 1 do
+        if i % 32 == 31 then H.tick() end -- (the port's yield point)
         -- cuts with an age of -1 are already in the LP and are therefore skipped
         -- Warning: Parallel case tries to add cuts already in current LP.
         -- Inefficient. Not sure what happens if added twice.
@@ -492,7 +486,7 @@ function HighsCutPool:separate(sol, domain, cutset, feastol, cutpools, thread_sa
     sortRange(efficacious_cuts, 0, size, function(a, b) return efficaciousBefore(a, b, size) end)
 
     -- double& bestObservedScore_ = thread_safe ? bestObservedScoreCopy : bestObservedScore;
-    local bestObservedScore_ = math_max(efficacious_cuts[0].first, self.bestObservedScore)
+    local bestObservedScore_ = stdmax(efficacious_cuts[0].first, self.bestObservedScore)
     if not thread_safe then self.bestObservedScore = bestObservedScore_ end
     local minScoreFactor_ = self.minScoreFactor
     local minScore = minScoreFactor_ * bestObservedScore_
@@ -530,6 +524,7 @@ function HighsCutPool:separate(sol, domain, cutset, feastol, cutpools, thread_sa
     local selectednnz = origselectednnz
 
     for e = 0, efficacious_cuts.n - 1 do
+        if e % 16 == 15 then H.tick() end -- (the port's yield point)
         local p = efficacious_cuts[e]
         local discard = false
         local maxpar = 0.1
@@ -650,11 +645,11 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
     local maxabscoef = 0.0
     for i = 0, Rlen - 1 do
         norm = norm + Rvalue[i] * Rvalue[i]
-        maxabscoef = math_max(maxabscoef, math_abs(Rvalue[i]))
+        maxabscoef = stdmax(maxabscoef, math_abs(Rvalue[i]))
         sortBuffer[i] = { first = Rindex[i], second = Rvalue[i] }
     end
     -- pdqsort_branchless by the column index
-    sortRange(sortBuffer, 0, Rlen, sortBufferBefore)
+    H.pdqsort_branchless(sortBuffer, 0, Rlen, sortBufferBefore)
     for i = 0, Rlen - 1 do
         Rindex[i] = sortBuffer[i].first
         Rvalue[i] = sortBuffer[i].second
@@ -674,14 +669,20 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
     if propagate then
         local newPropNzs = self.numPropNzs + Rlen
 
-        local avgModelNzs = mipsolver:numNonzero() / mipsolver:numRow()
+        -- A model without rows gives C++ 0 / 0 here, a NaN: std::max(NaN, lim)
+        -- is NaN and both tests below are false (the row is propagated). The
+        -- game's Lua does not compare a NaN reliably, so that case is kept
+        -- apart: `denseLimit` false stands for the NaN.
+        local numModelRow = mipsolver:numRow()
+        local avgModelNzs = numModelRow ~= 0 and mipsolver:numNonzero() / numModelRow or 0
+        local denseLimit = numModelRow ~= 0
 
         local newAvgPropNzs = newPropNzs / (self.numPropRows + 1)
 
         local alpha = 2.0
         if isConflict then
             -- for conflicts we allow an increased average propagation density
-            if newAvgPropNzs > math_max(alpha * avgModelNzs, self.minDensityLim) then
+            if denseLimit and newAvgPropNzs > stdmax(alpha * avgModelNzs, self.minDensityLim) then
                 propagate = false
             else
                 self.numPropRows = self.numPropRows + 1
@@ -690,7 +691,7 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
         else
             -- for cuts we do not want to accept any dense cuts and don't use the
             -- average but its actual length
-            if Rlen >= math_max(alpha * avgModelNzs, self.minDensityLim) then
+            if denseLimit and Rlen >= stdmax(alpha * avgModelNzs, self.minDensityLim) then
                 propagate = false
             else
                 self.numPropRows = self.numPropRows + 1
@@ -757,6 +758,7 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
 
     local propagationDomains = self.propagationDomains
     for k = 0, propagationDomains.n - 1 do propagationDomains[k]:cutAdded(rowindex, propagate) end
+    H.tick() -- (the port's yield point)
 
     if extractCliques and self == mipsolver.mipdata_:getCutPool() then
         -- if this is the global cutpool extract cliques from the cut

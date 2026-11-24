@@ -2,3 +2,5 @@ tests/.venv/
 __pycache__/
 reference/
 tests/tmp/
+build/
+build-checked/

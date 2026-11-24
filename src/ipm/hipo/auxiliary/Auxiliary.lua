@@ -157,6 +157,7 @@ function Hipo.permuteSym(iperm, ptr, rows, val, lower)
 
     -- go through the columns to count the nonzeros
     for j = 0, n - 1 do
+        if j % 128 == 127 then H.tick() end -- (the port's yield point)
         -- get new index of column
         local col = iperm[j]
 
@@ -188,6 +189,7 @@ function Hipo.permuteSym(iperm, ptr, rows, val, lower)
 
     -- go through the columns to assign row indices
     for j = 0, n - 1 do
+        if j % 128 == 127 then H.tick() end -- (the port's yield point)
         -- get new index of column
         local col = iperm[j]
 

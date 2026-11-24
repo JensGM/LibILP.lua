@@ -34,7 +34,7 @@ H.Ipx = H.Ipx or {}
 local Ipx = H.Ipx
 local huge = math.huge
 local vec, vecNew, vecPush = H.vec, H.vecNew, H.vecPush
-local function isinf(x) return x == huge or x == -huge end
+local isinf = H.isinf -- (NaN-safe in the game: util/HighsVec)
 
 local function PostprocessDependencies(iterate, basis, info)
     local model = iterate:model()

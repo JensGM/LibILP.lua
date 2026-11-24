@@ -8,7 +8,11 @@
 -- its methods are HiGHS's own, called as PORTING.md says (a colon; extra return values instead of
 -- out-parameters; zero-based vectors `H.vec` with their length in `n`). The constants and enums an
 -- addon needs to read results are on `LibILP` under HiGHS's names: `kHighsInf`, `HighsStatus`,
--- `HighsModelStatus`, `ObjSense`, `HighsVarType`, `HighsBasisStatus`.
+-- `HighsModelStatus`, `ObjSense`, `HighsVarType`, `HighsBasisStatus`, `SolutionStatus` with
+-- `kSolutionStatusNone`, `kSolutionStatusInfeasible`, `kSolutionStatusFeasible`, and for callbacks
+-- `HighsCallbackType` with `kCallbackLogging`, `kCallbackSimplexInterrupt`, `kCallbackIpmInterrupt`,
+-- `kCallbackMipSolution`, `kCallbackMipImprovingSolution`, `kCallbackMipLogging`,
+-- `kCallbackMipInterrupt` (and the other kCallback* values).
 --
 --     local highs = LibILP.Highs.new()
 --     highs:setOptionValue("output_flag", false)
@@ -100,6 +104,15 @@ lib.HighsModelStatus = H.HighsModelStatus
 lib.ObjSense = ObjSense
 lib.HighsVarType = HighsVarType
 lib.HighsBasisStatus = H.HighsBasisStatus
+-- what a callback (setCallback, startCallback) and the solution's status need
+lib.HighsCallbackType = H.HighsCallbackType
+lib.SolutionStatus = H.SolutionStatus
+for _, name in ipairs({ "kCallbackLogging", "kCallbackSimplexInterrupt", "kCallbackIpmInterrupt",
+    "kCallbackMipSolution", "kCallbackMipImprovingSolution", "kCallbackMipLogging", "kCallbackMipInterrupt",
+    "kCallbackMipGetCutPool", "kCallbackMipDefineLazyConstraints", "kCallbackMipUserSolution",
+    "kSolutionStatusNone", "kSolutionStatusInfeasible", "kSolutionStatusFeasible" }) do
+    lib[name] = H[name]
+end
 
 ---------------------------------------------------------------------------------------------------
 -- 2. The modelling layer of highspy
@@ -1328,7 +1341,9 @@ function M:qsum(items, initial) return qsum(items, initial) end
 ---------------------------------------------------------------------------------------------------
 
 local DEFAULT_BUDGET = 0.008 -- seconds of work per frame
-local DEFAULT_INTERVAL = 8 -- calls of H.tick between two looks at the clock
+-- Calls of H.tick between two looks at the clock. One: the solver's calls can be tenths of a
+-- second apart (a factorisation, a heuristic), so skipping any of them freezes the game.
+local DEFAULT_INTERVAL = 1
 
 local co_create, co_resume, co_yield, co_status, co_running =
     coroutine.create, coroutine.resume, coroutine.yield, coroutine.status, coroutine.running
@@ -1390,10 +1405,59 @@ end
 
 local INFO_FIELDS = { "simplex_iteration_count", "ipm_iteration_count", "crossover_iteration_count",
     "pdlp_iteration_count", "qp_iteration_count", "mip_node_count", "objective_function_value",
-    "mip_dual_bound", "mip_gap" }
+    "mip_primal_bound", "mip_dual_bound", "mip_gap" }
+
+-- The live figures of a MIP solve. HiGHS fills the info record only when the MIP solve ends, but
+-- it hands node count, bounds and gap to the kCallbackMipInterrupt callback at every check of its
+-- limits (HighsMipSolverData::checkLimits, top-level MIP only) and to kCallbackMipLogging with
+-- every line of the progress table. While a job of runAsync runs, the layer listens to those two
+-- beside the user's callback: the Highs object's HighsCallback gets its own callbackActive and
+-- callbackAction (fields of that object, removed when the job ends) that report the two types as
+-- active, keep the latest data, and pass every call on to the user's callback exactly when the
+-- user's callback is set and started for that type, returning the user's answer (otherwise
+-- false: no interrupt). checkLimits calls the callback only when a user callback is set, so when
+-- none is, a function that is never called stands in for it (the log options, which the logging
+-- callback uses, are not touched). `explored` is 100 * pruned_treeweight, the "Expl." column of
+-- the progress table, which the port's setCallbackDataOut adds to the data as mip_explored.
+local LIVE_FIELDS = { "mip_node_count", "mip_primal_bound", "mip_dual_bound", "mip_gap" }
+local function noCallback() end
+
+local function listen(job, highs)
+    local callback = highs.callback_
+    if type(callback) ~= "table" or job.listening then return end
+    local HighsCallback = H.HighsCallback
+    local mipInterrupt, mipLogging = H.kCallbackMipInterrupt, H.kCallbackMipLogging
+    local live = {}
+    job.live = live
+    job.listening = callback
+    if callback.user_callback == nil then callback.user_callback = noCallback end
+    callback.callbackActive = function(self, callback_type)
+        if callback_type == mipInterrupt or callback_type == mipLogging then return true end
+        return HighsCallback.callbackActive(self, callback_type)
+    end
+    callback.callbackAction = function(self, callback_type, message)
+        if callback_type == mipInterrupt or callback_type == mipLogging then
+            local data_out = self.data_out
+            for _, name in ipairs(LIVE_FIELDS) do live[name] = data_out[name] end
+            if type(data_out.mip_explored) == "number" then live.explored = 100 * data_out.mip_explored end
+            if not HighsCallback.callbackActive(self, callback_type) then return false end
+        end
+        return HighsCallback.callbackAction(self, callback_type, message)
+    end
+end
+
+local function unlisten(job)
+    local callback = job.listening
+    if not callback then return end
+    job.listening = nil
+    callback.callbackActive = nil
+    callback.callbackAction = nil
+    if callback.user_callback == noCallback then callback.user_callback = nil end
+end
 
 -- What is cheap to read while a job runs: the seconds since it started and, for a solve, the
--- counts and bounds of the solver's info record that are there.
+-- counts and bounds of the solver's info record that are there, and during a MIP solve the
+-- latest node count, bounds, gap and share explored that the MIP solver gave its callbacks.
 local function progressInfo(job)
     local info = { elapsed = clock() - job.started }
     local highs = job.highs
@@ -1403,6 +1467,13 @@ local function progressInfo(job)
             for _, name in ipairs(INFO_FIELDS) do
                 if type(record[name]) == "number" then info[name] = record[name] end
             end
+        end
+        -- (only while the info record has no MIP figures of its own: it gets them when the MIP
+        -- solve ends)
+        local live = job.live
+        if live and live.mip_node_count ~= nil and not ((info.mip_node_count or -1) >= 0) then
+            for _, name in ipairs(LIVE_FIELDS) do info[name] = live[name] end
+            info.explored = live.explored
         end
         -- the simplex counts its iterations as it goes; the info record has them only at the end
         local ekk = highs.ekk_instance_
@@ -1416,6 +1487,7 @@ end
 
 local function finish(job, status)
     job.status_ = status
+    unlisten(job)
     for k = #jobs, 1, -1 do
         if jobs[k] == job then table.remove(jobs, k) end
     end
@@ -1547,7 +1619,13 @@ function M:runAsync(options)
     local running = jobOf[self]
     if running and running.status_ == "running" then HighsError("Solver is already running.") end
     local highs = self
-    local job = lib.spawn(function() return highs:run(), highs end, options)
+    local job
+    job = lib.spawn(function()
+        listen(job, highs) -- the live MIP figures for onProgress, until the run ends
+        local status = highs:run()
+        unlisten(job)
+        return status, highs
+    end, options)
     job.highs = self
     jobOf[self] = job
     return job

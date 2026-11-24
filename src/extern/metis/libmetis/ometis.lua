@@ -422,6 +422,7 @@ function M.SplitGraphOrder(ctrl, graph)
     sxadj[0][0] = 0
     sxadj[1][0] = 0
     for i = 0, nvtxs - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         mypart = where[i]
         if mypart ~= 2 then -- else continue
             istart = xadj[i]

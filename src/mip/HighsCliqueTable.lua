@@ -33,11 +33,12 @@
 --     the clique's entries (nil where the C++ returns nullptr) and the length.
 --   * getNumNeighbourhoodQueries() returns the number; to add to it as the
 --     C++ does through the reference, add to the field numNeighbourhoodQueries.
---   * std::set<std::pair<HighsInt, HighsInt>> freespaces is a sorted vector
---     of pairs (PairSet below) with the same order.
---   * pdqsort is a stable sort here: an insertion sort below 24 elements,
---     which is what pdqsort does there, and a merge sort above. std::partition
---     is the algorithm of libstdc++ for bidirectional iterators.
+--   * std::set<std::pair<HighsInt, HighsInt>> freespaces is a balanced search
+--     tree of pairs (PairSet below) with the same order; a position (rank)
+--     stands for an iterator.
+--   * pdqsort and pdqsort_branchless are H.pdqsort and H.pdqsort_branchless
+--     (HiGHS's own, so ties end in HiGHS's order). std::partition is the
+--     algorithm of libstdc++ for bidirectional iterators.
 --   * The checks of HighsDebugSol (mipdata_->debugSolution) are left out, as in a
 --     HiGHS built without HIGHS_DEBUGSOL, where they are empty.
 --   * One thread: the parallel neighbourhood query is the sequential loop,
@@ -55,63 +56,17 @@ local kHighsIInf = H.kHighsIInf
 local setmetatable, type, pairs = setmetatable, type, pairs
 local math_floor, math_ceil, math_abs, math_max, math_min = math.floor, math.ceil, math.abs, math.max, math.min
 
+-- (the port's yield point in doAddClique: the entries added since the last
+-- one, counted over calls)
+local yieldWork = 0
+
 --------------------------------------------------------------------------
 -- helpers for what the C++ takes from the standard library
 --------------------------------------------------------------------------
 -- pdqsort(v.begin() + first, v.begin() + last, comp)
-local function sortRange(v, first, last, comp)
-    local n = last - first
-    if n < 2 then return end
-    if n < 24 then
-        -- insertion_sort of pdqsort
-        for cur = first + 1, last - 1 do
-            local tmp = v[cur]
-            if comp(tmp, v[cur - 1]) then
-                local sift = cur
-                repeat
-                    v[sift] = v[sift - 1]
-                    sift = sift - 1
-                until sift == first or not comp(tmp, v[sift - 1])
-                v[sift] = tmp
-            end
-        end
-        return
-    end
-    -- a stable merge sort
-    local buf = {}
-    local width = 1
-    while width < n do
-        local lo = first
-        while lo < last do
-            local mid = math_min(lo + width, last)
-            local hi = math_min(lo + 2 * width, last)
-            local i, j, k = lo, mid, 0
-            while i < mid and j < hi do
-                if comp(v[j], v[i]) then
-                    buf[k] = v[j]
-                    j = j + 1
-                else
-                    buf[k] = v[i]
-                    i = i + 1
-                end
-                k = k + 1
-            end
-            while i < mid do
-                buf[k] = v[i]
-                i = i + 1
-                k = k + 1
-            end
-            while j < hi do
-                buf[k] = v[j]
-                j = j + 1
-                k = k + 1
-            end
-            for t = 0, k - 1 do v[lo + t] = buf[t] end
-            lo = hi
-        end
-        width = width * 2
-    end
-end
+local function sortRange(v, first, last, comp) H.pdqsort(v, first, last, comp) end
+-- pdqsort_branchless(v.begin() + first, v.begin() + last, comp)
+local function sortRangeBranchless(v, first, last, comp) H.pdqsort_branchless(v, first, last, comp) end
 
 -- std::partition(v.begin() + first, v.begin() + last, pred): the position returned
 local function partition(v, first, last, pred)
@@ -188,58 +143,159 @@ local function assignVec(dst, src, first, last)
     dst.n = n
 end
 
--- std::set<std::pair<HighsInt, HighsInt>>: a sorted vector of pairs
+-- std::set<std::pair<HighsInt, HighsInt>>: a balanced search tree (AVL) of
+-- pairs, each node { f, s, left, right, height, count } counting its subtree,
+-- so that a position (an element's rank in the set's order) stands for an
+-- iterator and an insertion or an erase costs a logarithm as in std::set.
 local PairSet = {}
 PairSet.__index = PairSet
 
-function PairSet.new() return setmetatable({ f = {}, s = {}, n = 0 }, PairSet) end
+function PairSet.new() return setmetatable({ root = nil, n = 0 }, PairSet) end
 
 local function pairLess(a1, b1, a2, b2) return a1 < a2 or (a1 == a2 and b1 < b2) end
 
 -- the first position whose pair is not less than (a, b); n for end()
 function PairSet:lower_bound(a, b)
-    local lo, hi = 0, self.n
-    local f, s = self.f, self.s
-    while lo < hi do
-        local mid = math_floor((lo + hi) / 2)
-        if pairLess(f[mid], s[mid], a, b) then
-            lo = mid + 1
+    local t, pos = self.root, 0
+    while t do
+        if pairLess(t.f, t.s, a, b) then
+            local l = t.left
+            pos = pos + (l and l.count or 0) + 1
+            t = t.right
         else
-            hi = mid
+            t = t.left
         end
     end
-    return lo
+    return pos
+end
+
+local function pairSetHeight(t) return t and t.height or 0 end
+
+local function pairSetUpdate(t)
+    local l, r = t.left, t.right
+    local hl, hr = l and l.height or 0, r and r.height or 0
+    t.height = (hl > hr and hl or hr) + 1
+    t.count = (l and l.count or 0) + (r and r.count or 0) + 1
+end
+
+local function pairSetRotateRight(t)
+    local l = t.left
+    t.left = l.right
+    l.right = t
+    pairSetUpdate(t)
+    pairSetUpdate(l)
+    return l
+end
+
+local function pairSetRotateLeft(t)
+    local r = t.right
+    t.right = r.left
+    r.left = t
+    pairSetUpdate(t)
+    pairSetUpdate(r)
+    return r
+end
+
+local function pairSetRebalance(t)
+    pairSetUpdate(t)
+    local balance = pairSetHeight(t.left) - pairSetHeight(t.right)
+    if balance > 1 then
+        if pairSetHeight(t.left.left) < pairSetHeight(t.left.right) then t.left = pairSetRotateLeft(t.left) end
+        return pairSetRotateRight(t)
+    elseif balance < -1 then
+        if pairSetHeight(t.right.right) < pairSetHeight(t.right.left) then t.right = pairSetRotateRight(t.right) end
+        return pairSetRotateLeft(t)
+    end
+    return t
+end
+
+local function pairSetInsert(t, node)
+    if t == nil then return node end
+    if pairLess(node.f, node.s, t.f, t.s) then
+        t.left = pairSetInsert(t.left, node)
+    else
+        t.right = pairSetInsert(t.right, node)
+    end
+    return pairSetRebalance(t)
+end
+
+local function pairSetRemoveMin(t)
+    if t.left == nil then return t.right end
+    t.left = pairSetRemoveMin(t.left)
+    return pairSetRebalance(t)
+end
+
+-- the subtree t without the pair (a, b), which is in it
+local function pairSetRemove(t, a, b)
+    if pairLess(a, b, t.f, t.s) then
+        t.left = pairSetRemove(t.left, a, b)
+    elseif pairLess(t.f, t.s, a, b) then
+        t.right = pairSetRemove(t.right, a, b)
+    else
+        local l, r = t.left, t.right
+        if r == nil then return l end
+        local m = r
+        while m.left do m = m.left end
+        m.right = pairSetRemoveMin(r)
+        m.left = l
+        return pairSetRebalance(m)
+    end
+    return pairSetRebalance(t)
+end
+
+-- the node at the position pos (0 <= pos < n)
+local function pairSetAt(t, pos)
+    while true do
+        local l = t.left
+        local ls = l and l.count or 0
+        if pos < ls then
+            t = l
+        elseif pos == ls then
+            return t
+        else
+            pos = pos - ls - 1
+            t = t.right
+        end
+    end
 end
 
 function PairSet:emplace(a, b)
-    local pos = self:lower_bound(a, b)
-    local f, s = self.f, self.s
-    if pos < self.n and f[pos] == a and s[pos] == b then return end
-    for i = self.n, pos + 1, -1 do
-        f[i] = f[i - 1]
-        s[i] = s[i - 1]
+    local t = self.root
+    while t do
+        if pairLess(a, b, t.f, t.s) then
+            t = t.left
+        elseif pairLess(t.f, t.s, a, b) then
+            t = t.right
+        else
+            return
+        end
     end
-    f[pos], s[pos] = a, b
+    self.root = pairSetInsert(self.root, { f = a, s = b, left = nil, right = nil, height = 1, count = 1 })
     self.n = self.n + 1
 end
 
 function PairSet:eraseAt(pos)
-    local f, s = self.f, self.s
-    for i = pos, self.n - 2 do
-        f[i] = f[i + 1]
-        s[i] = s[i + 1]
-    end
+    local node = pairSetAt(self.root, pos)
+    self.root = pairSetRemove(self.root, node.f, node.s)
     self.n = self.n - 1
-    f[self.n], s[self.n] = nil, nil
 end
 
-function PairSet:get(pos) return self.f[pos], self.s[pos] end
+function PairSet:get(pos)
+    local node = pairSetAt(self.root, pos)
+    return node.f, node.s
+end
 
 function PairSet:empty() return self.n == 0 end
 
+local function pairSetCopy(t)
+    if t == nil then return nil end
+    return { f = t.f, s = t.s, left = pairSetCopy(t.left), right = pairSetCopy(t.right), height = t.height,
+        count = t.count }
+end
+
 function PairSet:copy()
     local other = PairSet.new()
-    for i = 0, self.n - 1 do other.f[i], other.s[i] = self.f[i], self.s[i] end
+    other.root = pairSetCopy(self.root)
     other.n = self.n
     return other
 end
@@ -376,9 +432,15 @@ end
 
 function HighsCliqueTable:resize(ncols)
     local invertedHashList, invertedHashListSizeTwo = self.invertedHashList, self.invertedHashListSizeTwo
-    for i = invertedHashList.n, 2 * ncols - 1 do invertedHashList[i] = HighsHashTree.new() end
+    for i = invertedHashList.n, 2 * ncols - 1 do
+        if i % 1024 == 1023 then H.tick() end -- (the port's yield point)
+        invertedHashList[i] = HighsHashTree.new()
+    end
     invertedHashList.n = 2 * ncols
-    for i = invertedHashListSizeTwo.n, 2 * ncols - 1 do invertedHashListSizeTwo[i] = HighsHashTree.new() end
+    for i = invertedHashListSizeTwo.n, 2 * ncols - 1 do
+        if i % 1024 == 1023 then H.tick() end -- (the port's yield point)
+        invertedHashListSizeTwo[i] = HighsHashTree.new()
+    end
     invertedHashListSizeTwo.n = 2 * ncols
     vecResize(self.numcliquesvar, 2 * ncols, 0)
     vecResize(self.colsubstituted, ncols, 0)
@@ -711,6 +773,7 @@ end
 -- void bronKerboschRecurse(BronKerboschData& data, HighsInt Plen, const CliqueVar* X, HighsInt Xlen) const:
 -- X is a vector or nil
 function HighsCliqueTable:bronKerboschRecurse(data, Plen, X, Xlen)
+    H.tick() -- (the port's yield point)
     local w = data.wR
     local sol = data.sol
     local P = data.P
@@ -873,6 +936,8 @@ function HighsCliqueTable:doAddClique(cliquevars, numcliquevars, equality, origi
     local fixtozero = false
     local k = clique.start
     for i = 0, numcliquevars - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 64 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local v = cliquevars[i]:copy()
 
         self:resolveSubstitution(v)
@@ -1353,10 +1418,12 @@ function HighsCliqueTable:extractCliques(mipsolver, inds, vals, complementation,
     -- constraint
     if nbin < ntotal then
         for i = 0, nbin - 1 do
+            H.tick() -- (the port's yield point)
             local bincol = inds[perm[i]]
             local impliedub = HighsCDouble.new(rhs) - vals[perm[i]]
             if implics:tooManyVarBounds() then break end
             for j = nbin, ntotal - 1 do
+                if (j - nbin) % 64 == 63 then H.tick() end -- (the port's yield point)
                 local col = inds[perm[j]]
                 if not globaldom:isFixed(col) then
                     local colub = HighsCDouble.new(globaldom.col_upper_[col]) - globaldom.col_lower_[col]
@@ -1424,6 +1491,7 @@ function HighsCliqueTable:extractCliques(mipsolver, inds, vals, complementation,
     end
 
     for k = nbin - 1, 1, -1 do
+        H.tick() -- (the port's yield point)
         local mincliqueval = rhs - vals[perm[k]] + feastol
         local cliqueend = partitionPoint(perm, 0, k, function(p) return vals[p] > mincliqueval end)
 
@@ -1466,7 +1534,7 @@ end
 function HighsCliqueTable:extendClique(neighbourhoodInds, clqVars, seedPos, extensionEnd, candidateOrder)
     local i = seedPos
     while i < extensionEnd do
-        if candidateOrder ~= nil then sortRange(clqVars, i, extensionEnd, candidateOrder) end
+        if candidateOrder ~= nil then sortRangeBranchless(clqVars, i, extensionEnd, candidateOrder) end
         local v = clqVars[i]
         local extensionStart = i + 1
         local n
@@ -1493,6 +1561,7 @@ function HighsCliqueTable:cliquePartition(objective, clqVars, partitionStart)
 
         local pos = 0
         while pos < numClqVars do
+            H.tick() -- (the port's yield point)
             vecPush(partitionStart, pos)
             pos = self:extendClique(neighbourhoodInds, clqVars, pos, numClqVars)
         end
@@ -1505,7 +1574,7 @@ function HighsCliqueTable:cliquePartition(objective, clqVars, partitionStart)
     local order = function(v1, v2)
         return (2 * v1.val - 1) * objective[v1.col] > (2 * v2.val - 1) * objective[v2.col]
     end
-    sortRange(clqVars, 0, clqVars.n, order)
+    sortRangeBranchless(clqVars, 0, clqVars.n, order)
 
     local neighbourhoodInds = vec()
 
@@ -1515,10 +1584,11 @@ function HighsCliqueTable:cliquePartition(objective, clqVars, partitionStart)
     vecPush(partitionStart, 0)
     local lastSwappedIndex = 0
     for i = 0, numClqVars - 1 do
+        if i % 4 == 3 then H.tick() end -- (the port's yield point)
         if i == extensionEnd then
             vecPush(partitionStart, i)
             extensionEnd = numClqVars
-            if lastSwappedIndex >= i then sortRange(clqVars, i, lastSwappedIndex + 1, order) end
+            if lastSwappedIndex >= i then sortRangeBranchless(clqVars, i, lastSwappedIndex + 1, order) end
             lastSwappedIndex = 0
         end
         local v = clqVars[i]
@@ -1549,12 +1619,14 @@ function HighsCliqueTable:cliqueCover(clqVars, cover)
     local pos = 0
 
     while pos < numClqVars do
+        H.tick() -- (the port's yield point)
         local cliqueEnd = self:extendClique(neighbourhoodInds, clqVars, pos, numClqVars, candidateOrder)
 
         local clique = vec()
         assignVec(clique, clqVars, pos, cliqueEnd)
 
         for i = 0, pos - 1 do
+            if i % 8 == 7 then H.tick() end -- (the port's yield point)
             local all = true
             for c = 0, clique.n - 1 do
                 if not self:haveCommonClique(clqVars[i], clique[c]) then
@@ -1657,7 +1729,7 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
     for i = 0, len - 1 do
         if not mipsolver:isColContinuous(inds[i]) then
             local impliedBound = (rhs - minact) / vals[i]
-            local boundTol = math_max(globaldom:feastol(), globaldom:epsilon() / math_abs(vals[i]))
+            local boundTol = H.stdmax(globaldom:feastol(), globaldom:epsilon() / math_abs(vals[i]))
             if vals[i] > 0 then
                 local boundVal = math_floor((impliedBound + globaldom.col_lower_[inds[i]] + boundTol):double())
                 globaldom:changeBound(HighsBoundType.kUpper, inds[i], boundVal, H.HighsDomain.Reason.unspecified())
@@ -1685,6 +1757,7 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
     -- constraint:
     if nbin < len then
         for i = 0, nbin - 1 do
+            H.tick() -- (the port's yield point)
             local bincol = inds[perm[i]]
             local impliedActivity = rhs - minact - math_abs(vals[perm[i]])
             for j = nbin, len - 1 do
@@ -1766,6 +1839,7 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
 
     local k = nbin - 1
     while k ~= 0 and self.numEntries < maxNewEntries do
+        H.tick() -- (the port's yield point)
         local mincliqueval = (rhs - minact - math_abs(vals[perm[k]]) + feastol):double()
         local cliqueend = partitionPoint(perm, 0, k, function(p) return math_abs(vals[p]) > mincliqueval end)
 
@@ -1819,6 +1893,7 @@ function HighsCliqueTable:extractCliquesFromRows(mipsolver, transformRows)
 
     local nonCutRows = mipdata.postSolveStack:getNonCutRows()
     for r = 0, nonCutRows.n - 1 do
+        if r % 8 == 7 then H.tick() end -- (the port's yield point)
         local i = nonCutRows[r]
         local start = ARstart_[i]
         local end_ = ARstart_[i + 1]
@@ -1979,6 +2054,7 @@ function HighsCliqueTable:extractObjCliques(mipsolver)
     if math_abs(vals[perm[0]]) + math_abs(vals[perm[1]]) <= (rhs - minact + feastol):double() then return end
 
     for k = nbin - 1, 1, -1 do
+        H.tick() -- (the port's yield point)
         local mincliqueval = (rhs - minact - math_abs(vals[perm[k]]) + feastol):double()
         local cliqueend = partitionPoint(perm, 0, k, function(p) return math_abs(vals[p]) > mincliqueval end)
 
@@ -2021,6 +2097,7 @@ function HighsCliqueTable:processInfeasibleVertices(globaldom)
     local infeasvertexstack = self.infeasvertexstack
     local cliques, cliqueentries, colDeleted = self.cliques, self.cliqueentries, self.colDeleted
     while infeasvertexstack.n ~= 0 and not globaldom:infeasible() do
+        H.tick() -- (the port's yield point)
         local v = infeasvertexstack[infeasvertexstack.n - 1]:complement()
         vecPop(infeasvertexstack)
 
@@ -2335,6 +2412,7 @@ function HighsCliqueTable:cleanupFixed(globaldom)
     local numcol = globaldom.col_upper_.n
     local oldnfixings = self.nfixings
     for i = 0, numcol - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         if not (self.colDeleted[i] or not globaldom:isFixed(i)) and
             (globaldom.col_lower_[i] == 1.0 or globaldom.col_lower_[i] == 0.0) then
             local fixval = globaldom.col_lower_[i]
@@ -2439,6 +2517,7 @@ function HighsCliqueTable:runCliqueMerging(globaldomain, clique, equation)
 
     local i = 0
     while i ~= initialCliqueSize and initialCliqueSize < clique.n do
+        H.tick() -- (the port's yield point)
         if not sameVar(clique[i], extensionstart) then
             local n
             n, self.numNeighbourhoodQueries = self:shrinkToNeighbourhood(neighbourhoodInds,
@@ -2490,6 +2569,7 @@ function HighsCliqueTable:runCliqueMergingAll(globaldomain)
     local maxNewEntries = self.numEntries + globaldomain:numModelNonzeros()
     local haveNonModelCliquesToMerge = false
     for k = 0, numcliqueslots - 1 do
+        if k % 16 == 15 then H.tick() end -- (the port's yield point)
         local skip = false
         if cliques[k].start == -1 then skip = true end
         if not skip and not cliques[k].equality and cliques[k].origin == kHighsIInf then skip = true end
@@ -2649,6 +2729,7 @@ function HighsCliqueTable:rebuild(ncols, postSolveStack, globaldomain, orig2redu
     newCliqueTable:setMinEntriesForParallelism(self.minEntriesForParallelism)
     local cliques, cliqueentries = self.cliques, self.cliqueentries
     for i = 0, cliques.n - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         if cliques[i].start ~= -1 then
             local numActive = cliques[i]:numActive()
 
@@ -2690,6 +2771,7 @@ function HighsCliqueTable:buildFrom(origModel, init)
     local ncliques = init.cliques.n
     local clqBuffer = vec()
     for i = 0, ncliques - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local c = init.cliques[i]
         if c.start ~= -1 and not (c:numActive() <= 1) then
             assignVec(clqBuffer, init.cliqueentries, c.start, c["end"])

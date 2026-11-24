@@ -40,7 +40,7 @@ local function idiv(a, b)
     return math.ceil(q)
 end
 
-local function cmax(a, b) if a < b then return b end return a end
+local cmax = H.stdmax -- (NaN-safe in the game: util/HighsVec)
 
 -- Factorisation with "hybrid formats".
 
@@ -94,6 +94,7 @@ function Hipo.denseFactFH(format, n, k, A, Ao, B, Bo, pivot_sign, pso, thresh, t
     -- LOOP OVER BLOCKS
     -- ===========================================================================
     for j = 0, n_blocks - 1 do
+        H.tick() -- (the port's yield point)
         -- j is the index of the block column
 
         -- jb is the number of columns
@@ -192,6 +193,7 @@ function Hipo.denseFactFH(format, n, k, A, Ao, B, Bo, pivot_sign, pso, thresh, t
 
             -- go through remaining blocks of columns
             for jj = j + 1, n_blocks - 1 do
+                H.tick() -- (the port's yield point)
                 -- number of columns in block jj
                 local col_jj = math_min(nb, k - nb * jj)
 

@@ -198,19 +198,11 @@ function HighsTextTable:numColumns() return self.headers_.n end
 
 function HighsTextTable:numRows() return self.rows_.n end
 
--- template <size_t Column> void sortRows(): std::sort, which is not stable. Here the rows that
--- compare equal keep their order.
+-- template <size_t Column> void sortRows(): std::sort, which is not stable: libstdc++'s
+-- algorithm (H.std_sort), so that rows that compare equal end in the same order
 function HighsTextTable:sortRows(Column)
     local rows_ = self.rows_
-    for i = 1, rows_.n - 1 do
-        local row = rows_[i]
-        local j = i - 1
-        while j >= 0 and row[Column] < rows_[j][Column] do
-            rows_[j + 1] = rows_[j]
-            j = j - 1
-        end
-        rows_[j + 1] = row
-    end
+    H.std_sort(rows_, 0, rows_.n, function(lhs, rhs) return lhs[Column] < rhs[Column] end)
 end
 
 function HighsTextTable:resetWidths()

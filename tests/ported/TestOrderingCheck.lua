@@ -661,7 +661,7 @@ local function sameArray(a, b, scale)
     if a.n ~= b.n then return false end
     for k = 0, a.n - 1 do
         local x, y = a[k], b[k]
-        local bothNaN = x ~= x and y ~= y
+        local bothNaN = LibILP.highs.isnan(x) and LibILP.highs.isnan(y)
         if not (x == y or bothNaN or close(x, y, scale)) then return false, k, x, y end
     end
     return true

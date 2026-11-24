@@ -16,7 +16,8 @@ local kHighsInf = H.kHighsInf
 local kHighsTiny = H.kHighsTiny
 local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
-local math_abs, math_max, math_min = math.abs, math.max, math.min
+local math_abs = math.abs
+local stdmax, stdmin = H.stdmax, H.stdmin
 
 
 function HPresolve:dualFixing(postsolve_stack, col)
@@ -125,6 +126,8 @@ function HPresolve:dualFixing(postsolve_stack, col)
 
     -- lambda that computes activities for single equation handling: the
     -- reference arguments activity and activityFinite are passed in and returned
+    ---@param val number
+    ---@param activity HighsCDouble
     local function computeActivity(col, val, activity, activityFinite, direction)
         -- direction =  1 -> update upper bound on activity (supremum)
         -- direction = -1 -> update lower bound on activity (infimum)
@@ -337,7 +340,7 @@ function HPresolve:dualFixing(postsolve_stack, col)
         tighter, newBound = hasTighterBound(col, 1, model.col_upper_[col], newBound)
         if tighter then
             -- do not make bounds inconsistent
-            newBound = math_max(newBound, model.col_lower_[col])
+            newBound = stdmax(newBound, model.col_lower_[col])
             -- update upper bound
             if newBound < model.col_upper_[col] - primal_feastol then
                 if newBound == model.col_lower_[col] then
@@ -352,7 +355,7 @@ function HPresolve:dualFixing(postsolve_stack, col)
             tighter, newBound = hasTighterBound(col, -1, model.col_lower_[col], newBound)
             if tighter then
                 -- do not make bounds inconsistent
-                newBound = math_min(newBound, model.col_upper_[col])
+                newBound = stdmin(newBound, model.col_upper_[col])
                 if newBound > model.col_lower_[col] + primal_feastol then
                     -- update lower bound
                     if newBound == model.col_upper_[col] then

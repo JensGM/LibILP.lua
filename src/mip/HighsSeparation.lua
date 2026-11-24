@@ -27,7 +27,7 @@
 local H = LibILP.highs
 
 local kHighsInf = H.kHighsInf
-local math_max = math.max
+local stdmax = H.stdmax
 local setmetatable, rawequal = setmetatable, rawequal
 
 -- a class of another part of the port, read when it is used
@@ -122,6 +122,7 @@ function HighsSeparation:separationRound(propdomain, status)
     mipdata.implications:separateImpliedBounds(lp, lp:getSolution().col_value, mipworker_:getCutPool(),
         mipdata.feastol, mipworker_:getGlobalDomain(), mipdata:parallelLockActive())
     -- (profiling_->stop(implBoundClock): dropped)
+    H.tick() -- (the port's yield point)
 
     local ncuts = 0
     local numboundchgs = propagateAndResolve()
@@ -144,6 +145,7 @@ function HighsSeparation:separationRound(propdomain, status)
         if queries ~= nil then mipdata.cliquetable.numNeighbourhoodQueries = queries end
     end
     -- (profiling_->stop(cliqueClock): dropped)
+    H.tick() -- (the port's yield point)
 
     numboundchgs = propagateAndResolve()
     if numboundchgs == -1 then
@@ -156,8 +158,10 @@ function HighsSeparation:separationRound(propdomain, status)
         lp:computeBasicDegenerateDuals(mipdata.feastol, propdomain, mipworker_:getGlobalDomain(),
             mipworker_:getConflictPool(), mipworker_:getPseudocost(), true)
     end
+    H.tick() -- (the port's yield point)
 
     local transLp = class("HighsTransformedLp").new(lp, mipdata.implications, mipworker_:getGlobalDomain())
+    H.tick() -- (the port's yield point)
     if mipworker_:getGlobalDomain():infeasible() then
         status = Status.kInfeasible
         return 0, status
@@ -166,6 +170,7 @@ function HighsSeparation:separationRound(propdomain, status)
 
     local separators = self.separators
     for k = 0, separators.n - 1 do
+        H.tick() -- (the port's yield point)
         separators[k]:run(lp, lpAggregator, transLp, mipworker_:getCutPool())
         if mipworker_:getGlobalDomain():infeasible() then
             status = Status.kInfeasible
@@ -181,6 +186,7 @@ function HighsSeparation:separationRound(propdomain, status)
     end
 
     local cutset = self.cutset
+    H.tick() -- (the port's yield point)
     mipworker_:getCutPool():separate(sol.col_value, propdomain, cutset, mipdata.feastol, mipdata.cutpools)
     -- Also separate the global cut pool
     if not rawequal(mipworker_:getCutPool(), mipdata:getCutPool()) then
@@ -190,7 +196,9 @@ function HighsSeparation:separationRound(propdomain, status)
     if cutset:numCuts() > 0 then
         ncuts = ncuts + cutset:numCuts()
         lp:addCuts(cutset)
+        H.tick() -- (the port's yield point)
         status = lp:resolveLp(propdomain)
+        H.tick() -- (the port's yield point)
         lp:performAging(true)
 
         -- only for the master domain.
@@ -232,7 +240,7 @@ function HighsSeparation:separate(propdomain)
             if ncuts == 0 or not lp:scaledOptimal(status) or lp:getFractionalIntegers().n == 0 then break end
 
             -- if the objective improved considerably we continue
-            if (lp:getObjective() - firstobj) <= math_max((lastobj - firstobj), mipsolver.mipdata_.feastol) * 1.01 then
+            if (lp:getObjective() - firstobj) <= stdmax((lastobj - firstobj), mipsolver.mipdata_.feastol) * 1.01 then
                 break
             end
         end

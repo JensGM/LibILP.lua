@@ -13,7 +13,7 @@ local math_abs = math.abs
 
 -- std::max and std::min, which keep the first argument when a comparison
 -- fails (NaN)
-local function cmax(a, b) if a < b then return b end return a end
+local cmax = H.stdmax -- (NaN-safe in the game: util/HighsVec)
 
 -- Dense Factorisation kernel
 
@@ -177,7 +177,13 @@ function Hipo.denseFactK(uplo, n, A, Ao, lda, pivot_sign, pso, thresh, totalreg,
         local step = 1
 
         local j = 0
+        local work = 0 -- (for the port's yield point: the entries the rank-1 updates touched)
         while j < n do
+            work = work + (n - j) * (n - j)
+            if work >= 16384 then
+                work = 0
+                H.tick() -- (the port's yield point)
+            end
             local flag_2x2 = false
 
             if options.pivoting then
@@ -194,7 +200,7 @@ function Hipo.denseFactK(uplo, n, A, Ao, lda, pivot_sign, pso, thresh, totalreg,
                 -- diagonal element
                 local Ajj = A[Ao + j + lda * j]
 
-                if Ajj ~= Ajj then return Hipo.kRetInvalidPivot end
+                if H.isnan(Ajj) then return Hipo.kRetInvalidPivot end
 
                 -- add regularisation
                 Ajj, totalreg[tro + j] = staticReg(Ajj, pivot_sign[pso + j], options, totalreg[tro + j])
@@ -228,7 +234,7 @@ function Hipo.denseFactK(uplo, n, A, Ao, lda, pivot_sign, pso, thresh, totalreg,
                 local d1 = A[Ao + j + lda * j]
                 local d2 = A[Ao + j + 1 + lda * (j + 1)]
 
-                if d1 ~= d1 or d2 ~= d2 then return Hipo.kRetInvalidPivot end
+                if H.isnan(d1) or H.isnan(d2) then return Hipo.kRetInvalidPivot end
 
                 -- off-diagonal pivot element
                 local offd = A[Ao + j + lda * (j + 1)]

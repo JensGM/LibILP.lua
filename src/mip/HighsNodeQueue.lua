@@ -9,19 +9,22 @@
 -- Differences in form:
 --   - The chunk allocator (Chunk, AllocatorState, NodesetAllocator) only
 --     manages memory and is not ported.
---   - NodeSet, std::set<std::pair<double, int64_t>>, is a sorted vector of
---     pairs { first = boundval, second = node } (zero-based, length in n)
---     with the methods of the set that HiGHS uses:
+--   - NodeSet, std::set<std::pair<double, int64_t>>, is a balanced search
+--     tree (AVL; each node is an element { first = boundval, second = node }
+--     that also counts its subtree; length in n), so that an insertion or an
+--     erase costs a logarithm as in std::set's red-black tree, with the
+--     methods of the set that HiGHS uses:
 --       set:size(), set:empty(),
 --       set:lower_bound(first, second), set:upper_bound(first, second)
 --           (or with one argument, a pair table): the position, set.n for end()
 --       set:get(pos): first, second of the element at a position (*it)
 --       set:emplace(first, second): the element and whether it was inserted
 --       set:erase(element)
---     An iterator is a position: set[pos].first, set[pos].second; begin() is
+--     An iterator is a position, the element's rank in key order: begin() is
 --     0, end() is set.n, rbegin() is set.n - 1. Positions move when the set
 --     changes, so what OpenNode keeps in domchglinks (iterators in C++) is
---     the element itself, which erase finds by its key.
+--     the element itself, which erase finds by its key. The keys are
+--     distinct, so the order of the elements is the set's.
 --   - The three red-black trees order the nodes by tuples of their fields;
 --     their getKey returns the node and keyLess compares the tuples, so that
 --     no tuple is made for every comparison.
@@ -53,70 +56,182 @@ local kUpper = 1
 --------------------------------------------------------------------------
 -- NodeSet: std::set<std::pair<double, int64_t>>
 --------------------------------------------------------------------------
+-- An AVL tree whose nodes are the elements: first, second (the key), left,
+-- right (nil for none), height and count (the size of the subtree). The
+-- count gives an element's rank, which is the position callers use.
 local NodeSet = {}
 NodeSet.__index = NodeSet
 
-function NodeSet.new() return setmetatable({ n = 0 }, NodeSet) end
+function NodeSet.new() return setmetatable({ n = 0, root = nil }, NodeSet) end
 
 function NodeSet:size() return self.n end
 
 function NodeSet:empty() return self.n == 0 end
 
--- *it for the position pos: returns first, second (as H.StdPairSet:get)
-function NodeSet:get(pos)
-    local p = self[pos]
-    return p.first, p.second
-end
-
 -- std::pair operator<
 local function pairLess(af, as, bf, bs) return af < bf or (not (bf < af) and as < bs) end
 
+-- the element at the position pos (0 <= pos < n)
+local function atPos(t, pos)
+    while true do
+        local l = t.left
+        local ls = l and l.count or 0
+        if pos < ls then
+            t = l
+        elseif pos == ls then
+            return t
+        else
+            pos = pos - ls - 1
+            t = t.right
+        end
+    end
+end
+
+-- *it for the position pos: returns first, second (as H.StdPairSet:get)
+function NodeSet:get(pos)
+    local p = atPos(self.root, pos)
+    return p.first, p.second
+end
+
 function NodeSet:lower_bound(first, second)
     if type(first) == "table" then first, second = first.first, first.second end
-    local lo, hi = 0, self.n
-    while lo < hi do
-        local mid = lo + math.floor((hi - lo) / 2)
-        local p = self[mid]
-        if pairLess(p.first, p.second, first, second) then lo = mid + 1 else hi = mid end
+    local t, pos = self.root, 0
+    while t do
+        if pairLess(t.first, t.second, first, second) then
+            local l = t.left
+            pos = pos + (l and l.count or 0) + 1
+            t = t.right
+        else
+            t = t.left
+        end
     end
-    return lo
+    return pos
 end
 
 function NodeSet:upper_bound(first, second)
     if type(first) == "table" then first, second = first.first, first.second end
-    local lo, hi = 0, self.n
-    while lo < hi do
-        local mid = lo + math.floor((hi - lo) / 2)
-        local p = self[mid]
-        if pairLess(first, second, p.first, p.second) then hi = mid else lo = mid + 1 end
+    local t, pos = self.root, 0
+    while t do
+        if pairLess(first, second, t.first, t.second) then
+            t = t.left
+        else
+            local l = t.left
+            pos = pos + (l and l.count or 0) + 1
+            t = t.right
+        end
     end
-    return lo
+    return pos
+end
+
+local function height(t) return t and t.height or 0 end
+
+local function update(t)
+    local l, r = t.left, t.right
+    local hl, hr = l and l.height or 0, r and r.height or 0
+    t.height = (hl > hr and hl or hr) + 1
+    t.count = (l and l.count or 0) + (r and r.count or 0) + 1
+end
+
+local function rotateRight(t)
+    local l = t.left
+    t.left = l.right
+    l.right = t
+    update(t)
+    update(l)
+    return l
+end
+
+local function rotateLeft(t)
+    local r = t.right
+    t.right = r.left
+    r.left = t
+    update(t)
+    update(r)
+    return r
+end
+
+local function rebalance(t)
+    update(t)
+    local balance = height(t.left) - height(t.right)
+    if balance > 1 then
+        if height(t.left.left) < height(t.left.right) then t.left = rotateLeft(t.left) end
+        return rotateRight(t)
+    elseif balance < -1 then
+        if height(t.right.right) < height(t.right.left) then t.right = rotateRight(t.right) end
+        return rotateLeft(t)
+    end
+    return t
+end
+
+local function insert(t, elem)
+    if t == nil then return elem end
+    if pairLess(elem.first, elem.second, t.first, t.second) then
+        t.left = insert(t.left, elem)
+    else
+        t.right = insert(t.right, elem)
+    end
+    return rebalance(t)
+end
+
+-- the subtree t without its smallest element
+local function removeMin(t)
+    if t.left == nil then return t.right end
+    t.left = removeMin(t.left)
+    return rebalance(t)
+end
+
+-- the subtree t without the element elem (which is in it). The elements
+-- themselves stay where callers hold them: an inner element is replaced by
+-- its successor's table, not by a copy of the successor's key.
+local function remove(t, elem)
+    if t == elem then
+        local l, r = t.left, t.right
+        t.left, t.right = nil, nil
+        if r == nil then return l end
+        local m = r
+        while m.left do m = m.left end
+        m.right = removeMin(r)
+        m.left = l
+        return rebalance(m)
+    end
+    if pairLess(elem.first, elem.second, t.first, t.second) then
+        t.left = remove(t.left, elem)
+    else
+        t.right = remove(t.right, elem)
+    end
+    return rebalance(t)
+end
+
+-- the element with the key (first, second), nil if there is none
+local function find(t, first, second)
+    while t do
+        if pairLess(first, second, t.first, t.second) then
+            t = t.left
+        elseif pairLess(t.first, t.second, first, second) then
+            t = t.right
+        else
+            return t
+        end
+    end
+    return nil
 end
 
 -- std::pair<iterator, bool> emplace(first, second): returns the element and whether it is new
 function NodeSet:emplace(first, second)
-    local pos = self:lower_bound(first, second)
-    local n = self.n
-    if pos < n then
-        local p = self[pos]
-        if p.first == first and p.second == second then return p, false end
-    end
-    for i = n, pos + 1, -1 do self[i] = self[i - 1] end
-    local elem = { first = first, second = second }
-    self[pos] = elem
-    self.n = n + 1
+    local p = find(self.root, first, second)
+    if p then return p, false end
+    local elem = { first = first, second = second, left = nil, right = nil, height = 1, count = 1 }
+    self.root = insert(self.root, elem)
+    self.n = self.n + 1
     return elem, true
 end
 
 -- erase(iterator): the element is found by its key. (In C++ an iterator
 -- erased twice is undefined; here the second erase finds nothing.)
 function NodeSet:erase(elem)
-    local pos = self:lower_bound(elem.first, elem.second)
-    local n = self.n
-    if pos >= n or self[pos] ~= elem then return end
-    for i = pos, n - 2 do self[i] = self[i + 1] end
-    self[n - 1] = nil
-    self.n = n - 1
+    if find(self.root, elem.first, elem.second) ~= elem then return end
+    self.root = remove(self.root, elem)
+    self.n = self.n - 1
 end
 
 --------------------------------------------------------------------------
@@ -354,6 +469,7 @@ function HighsNodeQueue:link_domchgs(node)
     domchglinks.n = numchgs
 
     for i = 0, numchgs - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
         local val = domchgstack[i].boundval
         local col = domchgstack[i].column
         local boundtype = domchgstack[i].boundtype
@@ -372,6 +488,7 @@ function HighsNodeQueue:unlink_domchgs(node)
     local domchglinks = opennode.domchglinks
 
     for i = 0, numchgs - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
         local col = domchgstack[i].column
         local boundtype = domchgstack[i].boundtype
         if boundtype == kLower then
@@ -440,7 +557,7 @@ function HighsNodeQueue:checkGlobalBounds(col, lb, ub, feastol, treeweight)
 
     local prunestart = colLowerNodes:lower_bound(ub + feastol, -1)
     for it = prunestart, colLowerNodes.n - 1 do
-        local node = colLowerNodes[it].second
+        local _, node = colLowerNodes:get(it)
         if not seen[node] then
             seen[node] = true
             delnodes[#delnodes + 1] = node
@@ -449,7 +566,7 @@ function HighsNodeQueue:checkGlobalBounds(col, lb, ub, feastol, treeweight)
 
     local pruneend = colUpperNodes:upper_bound(lb - feastol, kHighsIInf)
     for it = 0, pruneend - 1 do
-        local node = colUpperNodes[it].second
+        local _, node = colUpperNodes:get(it)
         if not seen[node] then
             seen[node] = true
             delnodes[#delnodes + 1] = node
@@ -458,6 +575,7 @@ function HighsNodeQueue:checkGlobalBounds(col, lb, ub, feastol, treeweight)
 
     table_sort(delnodes)
     for k = 1, #delnodes do
+        if k % 8 == 0 then H.tick() end -- (the port's yield point)
         local delnode = delnodes[k]
         if self.nodes[delnode].estimate ~= kHighsInf then
             treeweight:add(math_ldexp(1.0, 1 - self.nodes[delnode].depth))
@@ -478,6 +596,7 @@ function HighsNodeQueue:pruneInfeasibleNodes(globaldomain, feastol)
 
         local numCol = self.numCol
         for i = 0, numCol - 1 do
+            if i % 64 == 63 then H.tick() end -- (the port's yield point)
             self:checkGlobalBounds(i, globaldomain.col_lower_[i], globaldomain.col_upper_[i], feastol, treeweight)
         end
 
@@ -490,8 +609,9 @@ function HighsNodeQueue:pruneInfeasibleNodes(globaldomain, feastol)
         local HighsDomain = H.HighsDomain
         if HighsDomain == nil then H.notPorted("HighsDomain::Reason") end
         for i = 0, numCol - 1 do
+            if i % 64 == 63 then H.tick() end -- (the port's yield point)
             if colLowerNodes[i].n == numopennodes then
-                local globallb = colLowerNodes[i][0].first
+                local globallb = colLowerNodes[i]:get(0)
                 if globallb > globaldomain.col_lower_[i] then
                     globaldomain:changeBound(kLower, i, globallb, HighsDomain.Reason.unspecified())
                     if globaldomain:infeasible() then break end
@@ -499,7 +619,7 @@ function HighsNodeQueue:pruneInfeasibleNodes(globaldomain, feastol)
             end
 
             if colUpperNodes[i].n == numopennodes then
-                local globalub = colUpperNodes[i][colUpperNodes[i].n - 1].first
+                local globalub = colUpperNodes[i]:get(colUpperNodes[i].n - 1)
                 if globalub < globaldomain.col_upper_[i] then
                     globaldomain:changeBound(kUpper, i, globalub, HighsDomain.Reason.unspecified())
                     if globaldomain:infeasible() then break end
@@ -533,6 +653,7 @@ function HighsNodeQueue:performBounding(upper_limit)
         local nextNode = lowerTree:predecessor(maxLbNode)
         treeweight:add(self:pruneNode(maxLbNode))
         maxLbNode = nextNode
+        H.tick() -- (the port's yield point)
     end
 
     if self.optimality_limit < upper_limit then
@@ -545,6 +666,7 @@ function HighsNodeQueue:performBounding(upper_limit)
             nodes[maxLbNode].estimate = kHighsInf
             self:link_suboptimal(maxLbNode)
             maxLbNode = nextNode
+            H.tick() -- (the port's yield point)
         end
     end
 
@@ -556,6 +678,7 @@ function HighsNodeQueue:performBounding(upper_limit)
             local nextNode = suboptimalTree:predecessor(maxLbNode)
             self:unlink(maxLbNode)
             maxLbNode = nextNode
+            H.tick() -- (the port's yield point)
         end
     end
 
@@ -624,7 +747,7 @@ function HighsNodeQueue:getBestLowerBound()
 
     if self.suboptimalMin == -1 then return lb end
 
-    return math_min(nodes[self.suboptimalMin].lower_bound, lb)
+    return H.stdmin(nodes[self.suboptimalMin].lower_bound, lb)
 end
 
 function HighsNodeQueue:getBestBoundDomchgStackSize()

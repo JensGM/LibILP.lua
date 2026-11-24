@@ -1,0 +1,6 @@
+LuaJIT 2.1.1767980792 (JIT off: interpreter)  load 0.148 s (median of 3)
+  lseu                         run 1  wall   14.999  cpu   13.531  Optimal  obj 1120  nodes 9  iters 1669
+  lseu                         run 2  wall   13.526  cpu   13.445  Optimal  obj 1120  nodes 9  iters 1669
+  lseu                         run 3  wall   16.651  cpu   15.265  Optimal  obj 1120  nodes 9  iters 1669
+  lot_small_s3                 run 1  wall   81.688  cpu   78.689  Optimal  obj -19796  nodes 9  iters 4669
+  lot_small_s3                 run 2  wall   77.499  cpu   77.013  Optimal  obj -19796  nodes 9  iters 4669

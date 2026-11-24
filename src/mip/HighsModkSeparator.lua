@@ -120,6 +120,7 @@ function HighsModkSeparator:separateLpSolution(lpRelaxation, lpAggregator, trans
     local feastol, epsilon = mipdata.feastol, mipdata.epsilon
 
     for row = 0, lp.num_row_ - 1 do
+        if row % 16 == 15 then H.tick() end -- (the port's yield point)
         -- (a `continue` of the C++ loop is the end of this block)
         local leqRow
         local use = not skipRow[row]

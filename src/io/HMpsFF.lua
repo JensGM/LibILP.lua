@@ -915,7 +915,8 @@ function HMpsFF:parseCols(log_options, file)
     -- Record the nonzeros in any previous column
     local function recordColumn()
         if self.num_col ~= 0 then
-            if col_cost ~= 0 then
+            -- (a NaN is != 0 in C++; tested first, as the game's Lua has NaN == 0)
+            if H.isnan(col_cost) or col_cost ~= 0 then
                 vecPush(coeffobj, { first = self.num_col - 1, second = col_cost })
                 col_cost = 0
             end
@@ -957,7 +958,7 @@ function HMpsFF:parseCols(log_options, file)
             end
         elseif rowidx == -1 then
             -- Ignore duplicate entry
-            if col_cost ~= 0 then
+            if H.isnan(col_cost) or col_cost ~= 0 then
                 num_ignored_duplicate_cost_nz = num_ignored_duplicate_cost_nz + 1
                 if num_ignored_duplicate_cost_nz % report_ignored_duplicate_cost_nz_frequency == 0 then
                     H.highsLogUser(log_options, HighsLogType.kWarning,
@@ -1097,7 +1098,9 @@ function HMpsFF:parseCols(log_options, file)
                         H.highsLogUser(log_options, HighsLogType.kError, "Coefficient for column \"%s\" is NaN\n", marker)
                         return Parsekey.kFail
                     end
-                    if value ~= 0 then addEntry(marker, value, marker) end
+                    -- (C++'s `if (value)`: a NaN counts as nonzero; tested
+                    -- first, as the game's Lua has NaN == 0)
+                    if H.isnan(value) or value ~= 0 then addEntry(marker, value, marker) end
                 end
 
                 if not is_end(strline, end_) then
@@ -1133,7 +1136,7 @@ function HMpsFF:parseCols(log_options, file)
                                 marker)
                             return Parsekey.kFail
                         end
-                        if value ~= 0 then addEntry(marker, value, self.objective_name) end
+                        if H.isnan(value) or value ~= 0 then addEntry(marker, value, self.objective_name) end
                     end
                 end
             end
@@ -1325,7 +1328,7 @@ end
 -- a HighsInt, C++ leaves the result undefined: this is what the processors HiGHS is built for
 -- (x86-64) give, the smallest integer.
 local function toHighsInt(value)
-    if value ~= value or value >= 2147483648 or value <= -2147483649 then return -2147483648 end
+    if H.isnan(value) or value >= 2147483648 or value <= -2147483649 then return -2147483648 end
     if value >= 0 then return math_floor(value) end
     return -math_floor(-value)
 end

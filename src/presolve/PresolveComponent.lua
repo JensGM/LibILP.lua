@@ -7,7 +7,9 @@
 -- Calling conventions of this file:
 --   * init(lp [, mip]): the HighsTimer& argument of the original is left out
 --     (PORTING.md: timers are not passed); HPresolve:setInput is called
---     without its timer too.
+--     without its timer too. The caller may set the field `timer` after
+--     init (Highs:runPresolve sets its timer_), and run hands it to the
+--     HPresolve's field `timer`, which its log lines read.
 --   * getReducedProblem() and getPresolveLog() return the tables of data_,
 --     which stay the same across clear(), init() and run() (live
 --     references); data_.postSolveStack is replaced by clear(), as in C++.
@@ -90,6 +92,7 @@ function PresolveComponent:run()
     end
     local presolve = H.HPresolve.new()
     presolve:setInput(self.data_.reduced_lp_, self.options_, self.options_.presolve_reduction_limit)
+    presolve.timer = self.timer
     presolve:run(self.data_.postSolveStack)
     self.presolve_status_ = presolve:getPresolveStatus()
     if not presolve:failed() then

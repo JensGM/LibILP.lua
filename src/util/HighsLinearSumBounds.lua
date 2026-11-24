@@ -36,7 +36,10 @@ local function cdoubleVec() return { n = 0 } end
 
 -- std::vector<HighsCDouble>::resize: new entries are zero, each its own table
 local function resizeCDouble(v, n)
-    for k = v.n, n - 1 do v[k] = HighsCDouble.new(0.0) end
+    for k = v.n, n - 1 do
+        if k % 512 == 511 then H.tick() end -- (the port's yield point)
+        v[k] = HighsCDouble.new(0.0)
+    end
     v.n = n
 end
 
@@ -119,6 +122,11 @@ end
 
 -- void update(HighsInt& numInfs, HighsCDouble& activity, HighsInt direction,
 --             double bound, double coefficient) const: returns numInfs
+---@param activity HighsCDouble
+---@param direction integer
+---@param bound number
+---@param coefficient number
+---@return integer numInfs
 local function update(numInfs, activity, direction, bound, coefficient)
     if math_abs(bound) ~= kHighsInf then
         activity:add(direction * HighsCDouble.new(bound) * coefficient)

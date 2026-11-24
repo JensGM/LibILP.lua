@@ -24,8 +24,7 @@ local math_abs, math_sqrt = math.abs, math.sqrt
 local setmetatable = setmetatable
 
 -- std::max and std::min, which differ from math.max and math.min when one argument is nan
-local function math_max(a, b) if a < b then return b end return a end
-local function math_min(a, b) if b < a then return b end return a end
+local math_max, math_min = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 
 -- to = from (std::vector copy assignment) into a table that others hold
 local function vecSet(to, from)

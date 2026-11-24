@@ -15,7 +15,8 @@ local Result = HPresolve.Result
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
-local math_abs, math_max, math_min = math.abs, math.max, math.min
+local math_abs = math.abs
+local stdmax, stdmin = H.stdmax, H.stdmin
 
 
 function HPresolve:singletonColStuffing(postsolve_stack, col)
@@ -43,6 +44,11 @@ function HPresolve:singletonColStuffing(postsolve_stack, col)
     end
 
     -- lambda for updating row activity bounds
+    ---@param sumLower HighsCDouble
+    ---@param sumUpper HighsCDouble
+    ---@param aj number
+    ---@param lowerSumBound number
+    ---@param upperSumBound number
     local function updateActivityBounds(sumLower, sumUpper, sumLowerFinite, sumUpperFinite, aj, lowerSumBound,
                                         upperSumBound)
         sumLowerFinite = sumLowerFinite and math_abs(lowerSumBound) ~= kHighsInf
@@ -56,8 +62,8 @@ function HPresolve:singletonColStuffing(postsolve_stack, col)
     local function addCandidate(candidates, col, val, direction, minWeight, maxWeight, numIntegerCandidates)
         if model.integrality_[col] == HighsVarType.kInteger then numIntegerCandidates = numIntegerCandidates + 1 end
 
-        minWeight = math_min(minWeight, direction * val)
-        maxWeight = math_max(maxWeight, direction * val)
+        minWeight = stdmin(minWeight, direction * val)
+        maxWeight = stdmax(maxWeight, direction * val)
         H.vecPush(candidates, { col = col, val = val, multiplier = direction })
         return minWeight, maxWeight, numIntegerCandidates
     end
@@ -88,7 +94,10 @@ function HPresolve:singletonColStuffing(postsolve_stack, col)
         local minWeight = kHighsInf
         local maxWeight = -kHighsInf
 
+        local passes = 0 -- (for the port's yield point)
         for index, value in self:getRowVector(row):iter() do
+            passes = passes + 1
+            if passes % 32 == 0 then H.tick() end -- (the port's yield point)
             -- get column index, coefficient, cost and bounds
             local j = index
             local aj = direction * value
@@ -188,6 +197,7 @@ function HPresolve:singletonColStuffing(postsolve_stack, col)
 
         -- check candidates
         for k = 0, candidates.n - 1 do
+            if k % 8 == 7 then H.tick() end -- (the port's yield point)
             local t = candidates[k]
             -- both bounds have to be finite
             if model.col_lower_[t.col] == -kHighsInf or model.col_upper_[t.col] == kHighsInf then break end

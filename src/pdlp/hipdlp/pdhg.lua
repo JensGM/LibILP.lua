@@ -48,9 +48,8 @@ H.kUseCupdlpx = true
 H.kTempSetting = true
 
 -- std::max / std::min of two doubles
-local function stdmax(a, b) if a < b then return b end return a end
-local function stdmin(a, b) if b < a then return b end return a end
-local function isfinite(v) return v == v and v ~= INFINITY and v ~= -INFINITY end
+local stdmax, stdmin = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
 -- dst = src for std::vector: copied into dst's own table
 local function vset(dst, src)
@@ -1125,9 +1124,13 @@ function PDLPSolver:checkConvergence(iter, x, y, ax_vector, aty_vector, epsilon,
     results.relative_obj_gap = relative_obj_gap
 
     -- check convergence criteria (matching cuPDLP)
-    local primal_feasible = primal_feasibility < epsilon * (1.0 + self.unscaled_rhs_norm_)
-    local dual_feasible = dual_feasibility < epsilon * (1.0 + self.unscaled_c_norm_)
-    local gap_small = relative_obj_gap < epsilon
+    -- (a NaN measure, e.g. from an infinite bound times 0: C++'s `<` is
+    -- false; tested first, as the game's Lua compares a NaN as true)
+    local isnan = H.isnan
+    local primal_feasible = not isnan(primal_feasibility) and
+        primal_feasibility < epsilon * (1.0 + self.unscaled_rhs_norm_)
+    local dual_feasible = not isnan(dual_feasibility) and dual_feasibility < epsilon * (1.0 + self.unscaled_c_norm_)
+    local gap_small = not isnan(relative_obj_gap) and relative_obj_gap < epsilon
 
     return primal_feasible and dual_feasible and gap_small
 end
@@ -1391,7 +1394,9 @@ function PDLPSolver:updatePrimalWeightAtRestart(results)
 
     -- Track best weight
     local gap
-    if rel_primal > 0.0 and rel_dual > 0.0 then
+    -- (a NaN residual: C++'s `>` is false; tested first, as the game's Lua
+    -- compares a NaN as true)
+    if not H.isnan(rel_primal) and not H.isnan(rel_dual) and rel_primal > 0.0 and rel_dual > 0.0 then
         gap = math_abs(math.log10(rel_dual / rel_primal))
     else
         gap = self.best_primal_dual_residual_gap_

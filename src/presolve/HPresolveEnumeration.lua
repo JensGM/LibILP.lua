@@ -155,6 +155,7 @@ local function enumerateSolutions(self, postsolve_stack)
         local numnzs = 0
         local random = H.HighsRandom.new(options.random_seed)
         for i = 0, mipsolver:numRow() - 1 do
+            if i % 16 == 15 then H.tick() end -- (the port's yield point)
             -- skip redundant rows
             if not domain:isRedundantRow(i) then
                 -- skip non-binary rows
@@ -192,6 +193,7 @@ local function enumerateSolutions(self, postsolve_stack)
         local numRowsRemoved = 0
         local numComparisons = 0
         for i = 0, rows.n - 2 do
+            H.tick() -- (the port's yield point)
             -- get row index and skip removed rows
             local r = rows[i].row
             if r ~= -1 then
@@ -348,8 +350,8 @@ local function enumerateSolutions(self, postsolve_stack)
 
     local function updateWorstCaseBounds(col)
         -- update worst-case bounds
-        worstCaseLowerBound[col] = math_min(worstCaseLowerBound[col], domain.col_lower_[col])
-        worstCaseUpperBound[col] = math_max(worstCaseUpperBound[col], domain.col_upper_[col])
+        worstCaseLowerBound[col] = H.stdmin(worstCaseLowerBound[col], domain.col_lower_[col])
+        worstCaseUpperBound[col] = H.stdmax(worstCaseUpperBound[col], domain.col_upper_[col])
         -- check if worst-case bounds are not tighter than global bounds
         return worstCaseLowerBound[col] <= col_lower[col] and worstCaseUpperBound[col] >= col_upper[col]
     end

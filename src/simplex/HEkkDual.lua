@@ -1048,6 +1048,7 @@ function HEkkDual:rebuild()
         -- Record the synthetic clock for INVERT, and zero it for UPDATE
         ekk_instance_:resetSyntheticClock()
     end
+    H.tick() -- (the port's yield point)
 
     local alt_debug_level = -1
     --  if (ekk_instance_.debug_solve_report_) alt_debug_level =
@@ -1080,6 +1081,7 @@ function HEkkDual:rebuild()
     end
     -- Recompute dual solution
     ekk_instance_:computeDual()
+    H.tick() -- (the port's yield point)
 
     if info.backtracking_ then
         -- If backtracking, may change phase, so drop out
@@ -1087,9 +1089,11 @@ function HEkkDual:rebuild()
         return
     end
     self.dualInfeasCount = self:correctDualInfeasibilities(self.dualInfeasCount)
+    H.tick() -- (the port's yield point)
 
     -- Recompute primal solution
     ekk_instance_:computePrimal()
+    H.tick() -- (the port's yield point)
 
     -- Collect primal infeasible as a list
     self.dualRHS:createArrayOfPrimalInfeasibilities()
@@ -1193,8 +1197,10 @@ function HEkkDual:iterate()
     end
 
     self:chooseRow()
+    H.tick() -- (the port's yield point)
 
     self:chooseColumn(self.row_ep)
+    H.tick() -- (the port's yield point)
 
     if self:isBadBasisChange() then return end
 
@@ -1205,6 +1211,7 @@ function HEkkDual:iterate()
 
     -- updateFtranDSE performs the DSE FTRAN on pi_p
     if self.edge_weight_mode == EdgeWeightMode.kSteepestEdge then self:updateFtranDSE(self.row_ep) end
+    H.tick() -- (the port's yield point)
 
     -- updateVerify() Checks row-wise pivot against column-wise pivot for
     -- numerical trouble
@@ -1531,6 +1538,7 @@ function HEkkDual:chooseColumn(row_ep)
     --
     local quad_precision = false
     ekk_instance_:tableauRowPrice(quad_precision, row_ep, self.row_ap, debug_price_report)
+    H.tick() -- (the port's yield point)
     -- (HiGHS reports the rows here if debug_rows_report)
     --
     -- CHUZC

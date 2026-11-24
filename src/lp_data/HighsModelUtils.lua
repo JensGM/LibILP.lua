@@ -356,7 +356,7 @@ normaliseNamesVector = function(log_options, column, num_name_required, name_pre
     end
     -- Possibly check for duplicates
     invalid_names = invalid_names or name_hash:hasDuplicate(names)
-    name_hash.name2index = {}
+    name_hash:clear() -- name_hash.name2index.clear()
     if not invalid_names then
         -- Names are valid
         if num_blank ~= 0 or num_names_with_spaces ~= 0 then

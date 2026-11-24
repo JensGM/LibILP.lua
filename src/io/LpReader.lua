@@ -88,11 +88,10 @@
 --   * The namespace lp_reader is not kept: its Lexer and Parser are local to
 --     this file, as they are to LpReader.cpp.
 --   * std::sort of the Hessian entries (Parser::finish), which is not stable,
---     is a stable sort here. Entries that are equal in column and row are
---     summed in the order of the file; in HiGHS the order is that of its
---     standard library's sort, so the sum of three or more repeated quadratic
---     terms can differ in its last bit from one build of HiGHS to another,
---     and from the port.
+--     is libstdc++'s algorithm (H.std_sort). Entries that are equal in column
+--     and row are summed in the order that sort leaves them in, as in a HiGHS
+--     built with GCC (with libc++ or MSVC the sum of three or more repeated
+--     quadratic terms can differ in its last bit).
 local H = LibILP.highs
 
 local HighsLogType = H.HighsLogType
@@ -1181,45 +1180,16 @@ end
 
 -- std::sort(hessian_entries_.begin(), hessian_entries_.end()) with
 --   col < other.col || (col == other.col && row < other.row)
--- as a stable sort (see the head of this file): returns the order of the entries
+-- as libstdc++ does it (H.std_sort, see the head of this file): returns the
+-- order of the entries (sorting their positions moves them as the C++ moves
+-- the entries)
 local function sortedOrder(cols, rows)
     local n = cols.n
-    local order, buffer = {}, {}
+    local order = {}
     for i = 0, n - 1 do order[i] = i end
-    local width = 1
-    while width < n do
-        local left = 0
-        while left < n do
-            local mid = math_min(left + width, n)
-            local right = math_min(left + 2 * width, n)
-            local i, j, k = left, mid, left
-            while i < mid and j < right do
-                local a, b = order[i], order[j]
-                -- take from the right only what is less than the left
-                if cols[b] < cols[a] or (cols[b] == cols[a] and rows[b] < rows[a]) then
-                    buffer[k] = b
-                    j = j + 1
-                else
-                    buffer[k] = a
-                    i = i + 1
-                end
-                k = k + 1
-            end
-            while i < mid do
-                buffer[k] = order[i]
-                i = i + 1
-                k = k + 1
-            end
-            while j < right do
-                buffer[k] = order[j]
-                j = j + 1
-                k = k + 1
-            end
-            left = right
-        end
-        order, buffer = buffer, order
-        width = width * 2
-    end
+    H.std_sort(order, 0, n, function(a, b)
+        return cols[a] < cols[b] or (cols[a] == cols[b] and rows[a] < rows[b])
+    end)
     return order
 end
 

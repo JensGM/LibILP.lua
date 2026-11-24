@@ -107,7 +107,7 @@ M.rabs = math.abs
 -- not finite, zero, or outside the range of normal floats are left as they are: METIS's never
 -- are (they are weights and ratios of weights).
 function M.real_t(x)
-    if x == 0 or x ~= x or x == math.huge or x == -math.huge then return x end
+    if H.isnan(x) or x == 0 or x == math.huge or x == -math.huge then return x end
     local m, e = frexp(x) -- x = m * 2^e, 0.5 <= |m| < 1
     local s = m * 16777216 -- 2^24: the float's mantissa
     local r = floor(s + 0.5)

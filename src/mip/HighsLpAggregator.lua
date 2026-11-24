@@ -1,0 +1,70 @@
+-- This file is part of LibILP, a Lua port of HiGHS (https://highs.dev).
+-- Ported from highs/mip/HighsLpAggregator.cpp and HighsLpAggregator.h, HiGHS 1.16.0. MIT licence.
+--
+-- Helper class to compute single-row relaxations from the current LP
+-- relaxation by substituting bounds and aggregating rows.
+--
+-- lprelaxation:getRow(row) is read as returning len, inds, vals and,
+-- optionally, the position of the row's first entry in inds and vals (the
+-- C++ returns pointers into the middle of an array; 0 if not returned).
+local H = LibILP.highs
+
+local HighsLpAggregator = {}
+HighsLpAggregator.__index = HighsLpAggregator
+H.HighsLpAggregator = HighsLpAggregator
+
+function HighsLpAggregator.new(lprelaxation)
+    local self = setmetatable({ lprelaxation = lprelaxation, vectorsum = H.HighsSparseVectorSum.new() }, HighsLpAggregator)
+    self.vectorsum:setDimension(lprelaxation:getLp().num_row_ + lprelaxation:getLp().num_col_)
+    return self
+end
+
+-- add an LP row to the aggregation using the given weight
+function HighsLpAggregator:addRow(row, weight)
+    local len, inds, vals, start = self.lprelaxation:getRow(row)
+    start = start or 0
+
+    local vectorsum = self.vectorsum
+    for i = 0, len - 1 do vectorsum:add(inds[start + i], weight * vals[start + i]) end
+
+    vectorsum:add(self.lprelaxation:getLp().num_col_ + row, -weight)
+end
+
+-- returns the current aggregation of LP rows. The aggregation includes slack
+-- variables so that it is always an equation with right hand side 0.
+function HighsLpAggregator:getCurrentAggregation(inds, vals, negate)
+    local lprelaxation = self.lprelaxation
+    local droptol = lprelaxation:getMipSolver().options_mip_.small_matrix_value
+    local domain = lprelaxation:getMipSolver().mipdata_:getDomain()
+    local numCol = lprelaxation:numCols()
+    local termIsZero = H.termIsZero
+    local vectorsum = self.vectorsum
+    vectorsum:cleanup(function(col, val)
+        -- only drop values for columns and not for slack variables of rows as the
+        -- former are the only ones which might be subject to numerical error. The
+        -- values for row slack variables are exact copies of the weights used
+        -- (assuming that separators only add each row once). Also all the
+        -- separators will only allow rows that do have meaningful coefficient
+        -- contributions with the used weight
+        return col < numCol and termIsZero(val, domain.col_lower_[col], domain.col_upper_[col], droptol)
+    end)
+
+    -- inds = vectorsum.getNonzeros(): a copy into the caller's vector
+    local nonzeros = vectorsum:getNonzeros()
+    local len = nonzeros.n
+    for i = 0, len - 1 do inds[i] = nonzeros[i] end
+    inds.n = len
+    H.vecResize(vals, len, 0.0)
+
+    if negate then
+        for i = 0, len - 1 do vals[i] = -vectorsum:getValue(inds[i]) end
+    else
+        for i = 0, len - 1 do vals[i] = vectorsum:getValue(inds[i]) end
+    end
+end
+
+-- clear the current aggregation
+function HighsLpAggregator:clear() self.vectorsum:clear() end
+
+-- checks whether the current aggregation is empty
+function HighsLpAggregator:isEmpty() return self.vectorsum.nonzeroinds.n == 0 end

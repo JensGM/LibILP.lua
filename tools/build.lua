@@ -3054,8 +3054,11 @@ end
 -- n + A, n - A, n * A, n / A with n a number literal; -A; (A).
 ---------------------------------------------------------------------------
 -- the fingerprint of the HighsCDouble functions the templates were written
--- from (`lua-5.1 tools/build.lua --cd-fingerprint` prints the current one)
-local CD_FINGERPRINT = 656884838
+-- from (`lua-5.1 tools/build.lua --cd-fingerprint` prints the current one).
+-- 656884838 was the text with calls of two_sum, split and two_product; this
+-- is the text with them written out, the same operations in the same order
+-- (shown equal operation by operation, -0 and NaN included, by a differential test)
+local CD_FINGERPRINT = 1353255017
 local guardReport = {} -- (--guards) type guards cdscalar writes on parameters
 local function cdTextOk()
     -- the functions whose bodies the templates below copy, by their text

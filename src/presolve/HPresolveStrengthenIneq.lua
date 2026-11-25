@@ -82,19 +82,43 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
 
             local skiprow = false
 
-            while stack.n ~= 0 do
+            -- (the walk below writes out the vector helpers, with the stack's
+            -- length in sn and the lengths of the five vectors, which grow
+            -- together, in nk; the pair operations pairMinus, pairTimesNum and
+            -- pairAdd are written out, and maxviolation, continuouscontribution
+            -- and smallcontribution, new tables nothing else refers to, are held
+            -- as pairs during the walk and written back after it)
+            local col_lower, col_upper, integrality = model.col_lower_, model.col_upper_, model.integrality_
+            local kContinuous = HighsVarType.kContinuous
+            local mh, ml = maxviolation.hi, maxviolation.lo
+            local cch, ccl = continuouscontribution.hi, continuouscontribution.lo
+            local sch, scl = smallcontribution.hi, smallcontribution.lo
+            local sn = stack.n
+            local nk = reducedcost.n
+            while sn ~= 0 do
                 -- pop element from stack
-                local pos = H.vecPop(stack)
+                sn = sn - 1
+                local pos = stack[sn]
+                stack[sn] = nil
 
                 -- add non-zeros to stack
-                if ARright[pos] ~= -1 then H.vecPush(stack, ARright[pos]) end
-                if ARleft[pos] ~= -1 then H.vecPush(stack, ARleft[pos]) end
+                local child = ARright[pos]
+                if child ~= -1 then
+                    stack[sn] = child
+                    sn = sn + 1
+                end
+                child = ARleft[pos]
+                if child ~= -1 then
+                    stack[sn] = child
+                    sn = sn + 1
+                end
 
                 -- get column index
                 local col = Acol[pos]
 
                 -- skip row if a column bound is not finite
-                skiprow = model.col_lower_[col] == -kHighsInf or model.col_upper_[col] == kHighsInf
+                local cl, cu = col_lower[col], col_upper[col]
+                skiprow = cl == -kHighsInf or cu == kHighsInf
                 if skiprow then break end
 
                 -- compute maximum violation
@@ -107,38 +131,78 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
                 -- where it is stored)
                 local comp
                 local weight = Avalue[pos] * scale
-                -- ub = HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col])
-                local uhi, ulo = pairMinus(model.col_upper_[col], 0.0, model.col_lower_[col], 0.0)
-                local th, tl
+                -- ub = HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col]):
+                -- pairMinus(cu, 0.0, cl, 0.0)
+                local b = -cl
+                local x = cu + b
+                local z = x - cu
+                local uhi, ulo = x, ((cu - (x - z)) + (b - z)) + 0.0 - 0.0
+                local bnd
                 if weight > 0 then
                     comp = 1
                     -- maxviolation:add(HighsCDouble.new(model.col_upper_[col]) * weight)
-                    th, tl = pairTimesNum(model.col_upper_[col], 0.0, weight)
+                    bnd = cu
                 else
                     comp = -1
                     -- maxviolation:add(HighsCDouble.new(model.col_lower_[col]) * weight)
-                    th, tl = pairTimesNum(model.col_lower_[col], 0.0, weight)
-                    weight = -weight
+                    bnd = cl
                 end
-                maxviolation.hi, maxviolation.lo = pairAdd(maxviolation.hi, maxviolation.lo, th, tl)
+                -- th, tl = pairTimesNum(bnd, 0.0, weight)
+                local hi = bnd * weight
+                local s = factor * bnd
+                local a1 = s - (s - bnd)
+                local a2 = bnd - a1
+                s = factor * weight
+                local b1 = s - (s - weight)
+                local b2 = weight - b1
+                local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+                local c = 0.0 * weight
+                x = c + hi
+                z = x - c
+                local th, tl = x, lo + ((c - (x - z)) + (hi - z))
+                if comp == -1 then weight = -weight end
+                -- mh, ml = pairAdd(mh, ml, th, tl)
+                x = th + mh
+                z = x - th
+                mh, ml = x, (ml + ((th - (x - z)) + (mh - z))) + tl
 
-                -- weight * ub
-                th, tl = pairTimesNum(uhi, ulo, weight)
-                if model.integrality_[col] == HighsVarType.kContinuous then
-                    -- continuouscontribution:add(weight * ub)
-                    continuouscontribution.hi, continuouscontribution.lo =
-                        pairAdd(continuouscontribution.hi, continuouscontribution.lo, th, tl)
+                -- weight * ub: th, tl = pairTimesNum(uhi, ulo, weight)
+                hi = uhi * weight
+                s = factor * uhi
+                a1 = s - (s - uhi)
+                a2 = uhi - a1
+                s = factor * weight
+                b1 = s - (s - weight)
+                b2 = weight - b1
+                lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+                c = ulo * weight
+                x = c + hi
+                z = x - c
+                th, tl = x, lo + ((c - (x - z)) + (hi - z))
+                if integrality[col] == kContinuous then
+                    -- continuouscontribution:add(weight * ub): pairAdd(cch, ccl, th, tl)
+                    x = th + cch
+                    z = x - th
+                    cch, ccl = x, (ccl + ((th - (x - z)) + (cch - z))) + tl
                 elseif th + tl <= primal_feastol then -- (weight * ub):le(primal_feastol)
-                    -- smallcontribution:add(weight * ub)
-                    smallcontribution.hi, smallcontribution.lo = pairAdd(smallcontribution.hi, smallcontribution.lo, th, tl)
+                    -- smallcontribution:add(weight * ub): pairAdd(sch, scl, th, tl)
+                    x = th + sch
+                    z = x - th
+                    sch, scl = x, (scl + ((th - (x - z)) + (sch - z))) + tl
                 else
-                    H.vecPush(indices, reducedcost.n)
-                    H.vecPush(positions, pos)
-                    H.vecPush(reducedcost, HighsCDouble.new(weight))
-                    H.vecPush(complementation, comp)
-                    H.vecPush(upper, HighsCDouble.new(uhi, ulo))
+                    indices[nk] = nk -- (reducedcost.n)
+                    positions[nk] = pos
+                    reducedcost[nk] = HighsCDouble.new(weight)
+                    complementation[nk] = comp
+                    upper[nk] = HighsCDouble.new(uhi, ulo)
+                    nk = nk + 1
+                    indices.n, positions.n, reducedcost.n, complementation.n, upper.n = nk, nk, nk, nk, nk
                 end
             end
+            stack.n = sn
+            maxviolation.hi, maxviolation.lo = mh, ml
+            continuouscontribution.hi, continuouscontribution.lo = cch, ccl
+            smallcontribution.hi, smallcontribution.lo = sch, scl
 
             -- Check for timeout according to frequency, unless a particularly
             -- dense row has just been analysed

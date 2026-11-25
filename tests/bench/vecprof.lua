@@ -62,18 +62,43 @@ for line in io.lines(ROOT .. "LibILP.toc") do
     local name = line:match("^src\\(.+)%.lua%s*$")
     if name then
         loadFile((name:gsub("\\", "/")))
-        if name == "util\\HighsCDouble" and PROF then wrap(H.HighsCDouble, "new", never) end
-        if name == "util\\HighsHashTree" and PROF then wrap(H.HighsHashTree, "new", never) end
+        if name == "util\\HighsCDouble" and PROF then
+            wrap(H.HighsCDouble, "new", never)
+            if os.getenv("VECPROF_CD") == "1" then -- the operators that return a new HighsCDouble
+                for _, op in ipairs({ "__add", "__sub", "__mul", "__div", "__unm", "floor", "ceil", "abs", "round" }) do
+                    wrap(H.HighsCDouble, op, never)
+                end
+            end
+        end
+        if name == "util\\HighsHashTree" and PROF then
+            wrap(H.HighsHashTree, "new", never)
+            if os.getenv("VECPROF_TREES") == "1" then -- every tree made, to count the ones left empty
+                local trees, newTree = setmetatable({}, { __mode = "k" }), H.HighsHashTree.new
+                H.HighsHashTree.new = function(...)
+                    local t = newTree(...)
+                    trees[t] = true
+                    return t
+                end
+                H.vecprofTrees = trees
+            end
+        end
     end
 end
 
-local h = LibILP.Highs.new()
-h:setOptionValue("output_flag", false)
+-- model "bench": the in-game benchmark's model (Bench.lua), with its options
+local h
+if arg[1] == "bench" then
+    dofile(ROOT .. "Bench.lua")
+    h = LibILP.bench.buildModel()
+else
+    h = LibILP.Highs.new()
+    h:setOptionValue("output_flag", false)
+end
 for i = 2, #arg do
     local name, value = arg[i]:match("^([^=]+)=(.*)$")
     if name then h:setOptionValue(name, tonumber(value) or (value == "true" and true) or (value == "false" and false) or value) end
 end
-assert(h:readModel(arg[1]) == 0, "cannot read " .. arg[1])
+if arg[1] ~= "bench" then assert(h:readModel(arg[1]) == 0, "cannot read " .. arg[1]) end
 -- VECPROF_GC=run: the collector runs as usual (a timing; no allocation figure)
 local gcRun = os.getenv("VECPROF_GC") == "run"
 collectgarbage("collect")
@@ -86,6 +111,14 @@ local info = h:getInfo()
 print(("solve: %s, %.2f s cpu, nodes %s, lpiter %s, obj %.17g"):format(
     gcRun and "collector running" or ("%.1f MB allocated"):format(total / 1024), t,
     tostring(info.mip_node_count), tostring(info.simplex_iteration_count), info.objective_function_value))
+if H.vecprofTrees then
+    local made, empty = 0, 0
+    for t in pairs(H.vecprofTrees) do
+        made = made + 1
+        if t.root == nil then empty = empty + 1 end
+    end
+    print(("hash trees: %d made, %d empty at the end"):format(made, empty))
+end
 local rows = {}
 for k, s in pairs(stats) do rows[#rows + 1] = { k, s } end
 table.sort(rows, function(a, b) return a[2][2] > b[2][2] end)

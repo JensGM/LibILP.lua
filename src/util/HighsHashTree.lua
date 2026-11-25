@@ -83,23 +83,36 @@ HighsHashTree.Constants = {
 }
 
 -- static uint8_t get_hash_chunk(uint64_t hash, int pos)
+--
+-- (For speed in Lua, here and in the occupation flags below, floor(x / p)
+-- of a whole x >= 0 and a power of two p is written (x - x % p) / p, and
+-- the test floor(x / p) % 2 == 0 is x % (2 p) < p: the same values,
+-- exactly, without a call of math.floor.)
 local function get_hash_chunk(hhi, hlo, pos)
     -- (hash >> (64 - kBitsPerLevel - pos * kBitsPerLevel)) & (kBranchFactor - 1)
     local shift = 58 - pos * 6
-    if shift >= 32 then return floor(hhi / pow2[shift - 32]) % 64 end
-    return (floor(hlo / pow2[shift]) + (hhi % pow2[shift]) * pow2[32 - shift]) % 64
+    if shift >= 32 then
+        local p = pow2[shift - 32]
+        return (hhi - hhi % p) / p % 64
+    end
+    local p = pow2[shift]
+    return ((hlo - hlo % p) / p + (hhi % p) * pow2[32 - shift]) % 64
 end
 
 -- static uint16_t get_hash_chunks16(uint64_t hash, int pos)
 local function get_hash_chunks16(hhi, hlo, pos)
     -- (hash >> (48 - pos * kBitsPerLevel))
     local shift = 48 - pos * 6
-    if shift >= 32 then return floor(hhi / pow2[shift - 32]) % 65536 end
-    return (floor(hlo / pow2[shift]) + (hhi % pow2[shift]) * pow2[32 - shift]) % 65536
+    if shift >= 32 then
+        local p = pow2[shift - 32]
+        return (hhi - hhi % p) / p % 65536
+    end
+    local p = pow2[shift]
+    return ((hlo - hlo % p) / p + (hhi % p) * pow2[32 - shift]) % 65536
 end
 
 -- static uint8_t get_first_chunk16(uint16_t chunks) { return chunks >> (16 - kBitsPerLevel); }
-local function get_first_chunk16(chunks) return floor(chunks / 1024) end
+local function get_first_chunk16(chunks) return (chunks - chunks % 1024) / 1024 end
 
 -- static void set_hash_chunk(uint64_t& hash, uint64_t chunk, int chunkPos): returns the hash
 local function set_hash_chunk(hhi, hlo, chunk, chunkPos)
@@ -119,24 +132,24 @@ HighsHashTree.set_hash_chunk = set_hash_chunk
 local function occ_set(node, pos)
     if pos >= 32 then
         local p = pow2[pos - 32]
-        if floor(node.occHi / p) % 2 == 0 then node.occHi = node.occHi + p end
+        if node.occHi % pow2[pos - 31] < p then node.occHi = node.occHi + p end
     else
         local p = pow2[pos]
-        if floor(node.occLo / p) % 2 == 0 then node.occLo = node.occLo + p end
+        if node.occLo % pow2[pos + 1] < p then node.occLo = node.occLo + p end
     end
 end
 
 local function occ_flip(node, pos)
     if pos >= 32 then
         local p = pow2[pos - 32]
-        if floor(node.occHi / p) % 2 == 0 then
+        if node.occHi % pow2[pos - 31] < p then
             node.occHi = node.occHi + p
         else
             node.occHi = node.occHi - p
         end
     else
         local p = pow2[pos]
-        if floor(node.occLo / p) % 2 == 0 then
+        if node.occLo % pow2[pos + 1] < p then
             node.occLo = node.occLo + p
         else
             node.occLo = node.occLo - p
@@ -145,14 +158,18 @@ local function occ_flip(node, pos)
 end
 
 local function occ_test(node, pos)
-    if pos >= 32 then return floor(node.occHi / pow2[pos - 32]) % 2 == 1 end
-    return floor(node.occLo / pow2[pos]) % 2 == 1
+    if pos >= 32 then return node.occHi % pow2[pos - 31] >= pow2[pos - 32] end
+    return node.occLo % pow2[pos + 1] >= pow2[pos]
 end
 
 -- int num_set_until(uint8_t pos) const { return popcnt(occupation >> pos); }
 local function occ_num_set_until(node, pos)
-    if pos >= 32 then return popcnt32(floor(node.occHi / pow2[pos - 32])) end
-    return popcnt32(node.occHi) + popcnt32(floor(node.occLo / pow2[pos]))
+    if pos >= 32 then
+        local x, p = node.occHi, pow2[pos - 32]
+        return popcnt32((x - x % p) / p)
+    end
+    local x, p = node.occLo, pow2[pos]
+    return popcnt32(node.occHi) + popcnt32((x - x % p) / p)
 end
 
 -- int num_set_after(uint8_t pos) const { return popcnt(occupation << (63 - (pos))); }

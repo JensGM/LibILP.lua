@@ -17,7 +17,6 @@ local HighsHashHelpers = H.HighsHashHelpers
 local pair_hash = HighsHashHelpers.pair_hash
 local log2i = HighsHashHelpers.log2i
 local bxor = bit.bxor
-local floor = math.floor
 
 local TWO32 = 4294967296
 
@@ -53,18 +52,26 @@ function HighsRandom:advance()
     -- advance state with simple xorshift the outputs are produced by applying
     -- strongly universal hash functions to the state so that the least
     -- significant bits are as well distributed as the most significant bits.
+    -- (floor(x / 2^k) of a whole x is written (x - x % 2^k) / 2^k: the same
+    -- value, exactly, without a call; the six bit.bxor stay)
     local hi, lo = self.state_hi, self.state_lo
     -- state ^= state >> 12;
-    lo = bxor(lo, floor(lo / 4096) + (hi % 4096) * 1048576) % TWO32
-    hi = bxor(hi, floor(hi / 4096)) % TWO32
+    local h = hi % 4096
+    lo = bxor(lo, (lo - lo % 4096) / 4096 + h * 1048576) % TWO32
+    hi = bxor(hi, (hi - h) / 4096) % TWO32
     -- state ^= state << 25;
-    hi = bxor(hi, (hi % 128) * 33554432 + floor(lo / 128)) % TWO32
-    lo = bxor(lo, (lo % 128) * 33554432) % TWO32
+    local l = lo % 128
+    hi = bxor(hi, (hi % 128) * 33554432 + (lo - l) / 128) % TWO32
+    lo = bxor(lo, l * 33554432) % TWO32
     -- state ^= state >> 27;
-    lo = bxor(lo, floor(lo / 134217728) + (hi % 134217728) * 32) % TWO32
-    hi = bxor(hi, floor(hi / 134217728)) % TWO32
+    h = hi % 134217728
+    lo = bxor(lo, (lo - lo % 134217728) / 134217728 + h * 32) % TWO32
+    hi = bxor(hi, (hi - h) / 134217728) % TWO32
     self.state_hi, self.state_lo = hi, lo
 end
+-- (the draws below call it as a local function, not as a method: no code
+-- replaces advance on a generator or a class)
+local advance = HighsRandom.advance
 
 -- the outputs tried for one state, in the order of the C++ (there is no 8)
 local kTryOutput32 = { 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
@@ -80,13 +87,14 @@ local function drawUniform32(self, sup, nbits)
     -- expect nbits to be at most 32 for this 32 bit version.
     local divisor = pow2[32 - nbits]
     while true do
-        self:advance()
+        advance(self)
         local lo = self.state_lo
         local hi = self.state_hi
 
         for index = 1, 31 do
             -- val = static_cast<uint32_t>(pair_hash<n>(lo, hi) >> (64 - nbits))
-            local val = floor(pair_hash(kTryOutput32[index], lo, hi) / divisor)
+            local h = pair_hash(kTryOutput32[index], lo, hi)
+            local val = (h - h % divisor) / divisor -- floor(h / divisor)
             if val < sup then return val end
         end
     end
@@ -101,7 +109,7 @@ local function drawUniform64(self, sup, nbits)
     if nbits <= 32 then return drawUniform32(self, sup, nbits) end
 
     while true do
-        self:advance()
+        advance(self)
         local lo = self.state_lo
         local hi = self.state_hi
 
@@ -111,8 +119,10 @@ local function drawUniform64(self, sup, nbits)
             local ahi, alo = pair_hash(2 * n, lo, hi)
             local bhi = pair_hash(2 * n + 1, lo, hi)
             local shift = 64 - nbits -- 11 .. 31
-            local vhi = floor(ahi / pow2[shift])
-            local vlo = floor(alo / pow2[shift]) + (ahi % pow2[shift]) * pow2[32 - shift]
+            local p = pow2[shift]
+            local a0 = ahi % p
+            local vhi = (ahi - a0) / p -- floor(ahi / p)
+            local vlo = (alo - alo % p) / p + a0 * pow2[32 - shift]
             vlo = bxor(vlo, bhi) % TWO32
             local val = vhi * TWO32 + vlo
             if val < sup then return val end
@@ -125,9 +135,10 @@ end
 -- with min and sup, a random integer between [min,sup)
 function HighsRandom:integer(min, sup)
     if min == nil then
-        self:advance()
+        advance(self)
         -- use 31 bits of the 64 bit result
-        return floor(pair_hash(0, self.state_lo, self.state_hi) / 2)
+        local h = pair_hash(0, self.state_lo, self.state_hi)
+        return (h - h % 2) / 2 -- floor(h / 2)
     end
     if sup ~= nil then return min + self:integer(sup - min) end
     sup = min
@@ -138,14 +149,15 @@ end
 
 -- Return a random fraction - real in (0, 1)
 function HighsRandom:fraction()
-    self:advance()
+    advance(self)
     -- 52 bit output is in interval [0,2^52-1]
     -- output = (pair_hash<0>(lo, hi) >> (64 - 52)) ^ (pair_hash<1>(lo, hi) >> (64 - 26))
     local ahi, alo = pair_hash(0, self.state_lo, self.state_hi)
     local bhi = pair_hash(1, self.state_lo, self.state_hi)
-    local ohi = floor(ahi / 4096)
-    local olo = floor(alo / 4096) + (ahi % 4096) * 1048576
-    olo = bxor(olo, floor(bhi / 64)) % TWO32
+    local a0 = ahi % 4096
+    local ohi = (ahi - a0) / 4096 -- floor(ahi / 4096), and so on
+    local olo = (alo - alo % 4096) / 4096 + a0 * 1048576
+    olo = bxor(olo, (bhi - bhi % 64) / 64) % TWO32
     local output = ohi * TWO32 + olo
     -- compute (1+output) / (2^52+1) which is strictly between 0 and 1
     return (1 + output) * 2.2204460492503125e-16
@@ -153,13 +165,14 @@ end
 
 -- Return a random fraction - real in [0, 1]
 function HighsRandom:closedFraction()
-    self:advance()
+    advance(self)
     -- 53 bit result is in interval [0,2^53-1]
     -- output = (pair_hash<0>(lo, hi) >> (64 - 53)) ^ (pair_hash<1>(lo, hi) >> 32)
     local ahi, alo = pair_hash(0, self.state_lo, self.state_hi)
     local bhi = pair_hash(1, self.state_lo, self.state_hi)
-    local ohi = floor(ahi / 2048)
-    local olo = floor(alo / 2048) + (ahi % 2048) * 2097152
+    local a0 = ahi % 2048
+    local ohi = (ahi - a0) / 2048 -- floor(ahi / 2048), and so on
+    local olo = (alo - alo % 2048) / 2048 + a0 * 2097152
     olo = bxor(olo, bhi) % TWO32
     local output = ohi * TWO32 + olo
     -- compute output / (2^53-1) in double precision which is in the closed
@@ -172,7 +185,7 @@ function HighsRandom:real(a, b) return a + (b - a) * self:closedFraction() end
 
 -- Return a random bit
 function HighsRandom:bit()
-    self:advance()
+    advance(self)
     return pair_hash(0, self.state_lo, self.state_hi) >= 2147483648
 end
 

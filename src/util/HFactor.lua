@@ -73,6 +73,11 @@ local stdmax, stdmin = H.stdmax, H.stdmin
 local kHighsInf = H.kHighsInf or math.huge
 local kHighsTiny = H.kHighsTiny or 1e-14
 local kHighsZero = H.kHighsZero or 1e-50
+-- Hand-tuned (tests/bench/tuning-factor.md): in the solves, abs(x) < kHighsTiny is written
+-- x < kHighsTiny and x > kMinusHighsTiny, and abs(x) > kHighsTiny is written
+-- x > kHighsTiny or x < kMinusHighsTiny: the same answer for every x (for a NaN both are false
+-- under IEEE comparisons and both true in the game's), without the call of math.abs.
+local kMinusHighsTiny = -kHighsTiny
 local kRunningAverageMultiplier = H.kRunningAverageMultiplier or 0.05
 local kHighsDebugLevelMin = H.kHighsDebugLevelMin or 0
 local kPivotIllegal = H.kPivotIllegal or -1
@@ -546,7 +551,7 @@ local function solveMatrixT(X_Start, x_end, y_start, y_end, t_index, t_value, t_
     end
 
     -- Scatter by Y
-    if abs(pivot_multiplier) > kHighsTiny then
+    if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
         local work_count = rhs_count
 
         pivot_multiplier = pivot_multiplier / t_pivot
@@ -558,7 +563,7 @@ local function solveMatrixT(X_Start, x_end, y_start, y_end, t_index, t_value, t_
                 rhs_index[work_count] = index
                 work_count = work_count + 1
             end
-            rhs_array[index] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+            rhs_array[index] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
 
         rhs_count = work_count
@@ -574,6 +579,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
     local rhs_count = rhs.count
     local rhs_index = rhs.index
     local rhs_array = rhs.array
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loops)
 
     -- Take count
 
@@ -638,7 +644,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
             list_mark[i] = false
             local pivotRow = h_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 local start = h_start[i]
@@ -659,7 +665,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
             list_mark[i] = false
             local pivotRow = h_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 pivot_multiplier = pivot_multiplier / h_pivot_value[i]
                 rhs_array[pivotRow] = pivot_multiplier
                 rhs_index[rhs_count] = pivotRow
@@ -2131,13 +2137,14 @@ function HFactor:ftranL(rhs, expected_density, factor_timer_clock_pointer)
         local l_start = self.l_start
         local l_index = self.l_index
         local l_value = self.l_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
         for i = 0, num_row - 1 do
             local pivotRow = l_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 local start = l_start[i]
@@ -2173,13 +2180,14 @@ function HFactor:btranL(rhs, expected_density, factor_timer_clock_pointer)
         local lr_start = self.lr_start
         local lr_index = self.lr_index
         local lr_value = self.lr_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
         for i = num_row - 1, 0, -1 do
             local pivotRow = l_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 rhs_array[pivotRow] = pivot_multiplier
@@ -2240,6 +2248,7 @@ function HFactor:ftranU(rhs, expected_density, factor_timer_clock_pointer)
         local u_end = self.u_last_p
         local u_index = self.u_index
         local u_value = self.u_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
@@ -2250,7 +2259,7 @@ function HFactor:ftranU(rhs, expected_density, factor_timer_clock_pointer)
             if pivotRow ~= -1 then
                 -- Normal part
                 local pivot_multiplier = rhs_array[pivotRow]
-                if abs(pivot_multiplier) > kHighsTiny then
+                if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                     pivot_multiplier = pivot_multiplier / u_pivot_value[i_logic]
                     rhs_index[rhs_count] = pivotRow
                     rhs_count = rhs_count + 1
@@ -2308,6 +2317,7 @@ function HFactor:btranU(rhs, expected_density, factor_timer_clock_pointer)
         local ur_end = self.ur_lastp
         local ur_index = self.ur_index
         local ur_value = self.ur_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
@@ -2318,7 +2328,7 @@ function HFactor:btranU(rhs, expected_density, factor_timer_clock_pointer)
             if pivotRow ~= -1 then
                 -- Normal part
                 local pivot_multiplier = rhs_array[pivotRow]
-                if abs(pivot_multiplier) > kHighsTiny then
+                if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                     pivot_multiplier = pivot_multiplier / u_pivot_value[i_logic]
                     rhs_index[rhs_count] = pivotRow
                     rhs_count = rhs_count + 1
@@ -2371,6 +2381,7 @@ function HFactor:ftranFT(vector)
     local pf_start = self.pf_start
     local pf_index = self.pf_index
     local pf_value = self.pf_value
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     for i = 0, pf_pivot_count - 1 do
         local iRow = pf_pivot_index[i]
         local value0 = rhs_array[iRow]
@@ -2386,7 +2397,7 @@ function HFactor:ftranFT(vector)
                 rhs_index[rhs_count] = iRow
                 rhs_count = rhs_count + 1
             end
-            rhs_array[iRow] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+            rhs_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
     end
     -- Save count back
@@ -2408,6 +2419,7 @@ function HFactor:btranFT(vector)
     local pf_start = self.pf_start
     local pf_index = self.pf_index
     local pf_value = self.pf_value
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     -- Apply row ETA backward
     local rhs_synthetic_tick = 0
     for i = pf_pivot_count - 1, 0, -1 do
@@ -2425,7 +2437,7 @@ function HFactor:btranFT(vector)
                     rhs_index[rhs_count] = iRow
                     rhs_count = rhs_count + 1
                 end
-                rhs_array[iRow] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+                rhs_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
             end
         end
     end
@@ -2448,11 +2460,12 @@ function HFactor:ftranPF(vector)
     local rhs_index = vector.index
     local rhs_array = vector.array
 
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     -- Forwardly
     for i = 0, pf_pivot_count - 1 do
         local pivotRow = pf_pivot_index[i]
         local pivot_multiplier = rhs_array[pivotRow]
-        if abs(pivot_multiplier) > kHighsTiny then
+        if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
             pivot_multiplier = pivot_multiplier / pf_pivot_value[i]
             rhs_array[pivotRow] = pivot_multiplier
             for k = pf_start[i], pf_start[i + 1] - 1 do
@@ -2463,7 +2476,7 @@ function HFactor:ftranPF(vector)
                     rhs_index[rhs_count] = index
                     rhs_count = rhs_count + 1
                 end
-                rhs_array[index] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+                rhs_array[index] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
             end
         end
     end
@@ -2499,7 +2512,8 @@ function HFactor:btranPF(vector)
             rhs_index[rhs_count] = pivotRow
             rhs_count = rhs_count + 1
         end
-        rhs_array[pivotRow] = (abs(pivot_multiplier) < kHighsTiny) and 1e-100 or pivot_multiplier
+        rhs_array[pivotRow] = (pivot_multiplier < kHighsTiny and pivot_multiplier > kMinusHighsTiny) and 1e-100 or
+            pivot_multiplier
     end
 
     -- Save count

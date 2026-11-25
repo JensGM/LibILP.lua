@@ -18,11 +18,15 @@
 local H = LibILP.highs
 
 local vec, vecResize, vecAssign, vecEqual = H.vec, H.vecResize, H.vecAssign, H.vecEqual
-local abs = math.abs
 
 -- lp_data/HConst.h (the fallbacks are HiGHS's values, for when that file is not loaded yet)
 local kHighsTiny = H.kHighsTiny or 1e-14
 local kHighsZero = H.kHighsZero or 1e-50
+-- Hand-tuned (tests/bench/tuning-factor.md): abs(x) < kHighsTiny is written
+-- x < kHighsTiny and x > kMinusHighsTiny, and abs(x) >= kHighsTiny is written
+-- x >= kHighsTiny or x <= kMinusHighsTiny: the same answer for every x (for a NaN both are
+-- false under IEEE comparisons and both true in the game's), without the call of math.abs.
+local kMinusHighsTiny = -kHighsTiny
 
 local HVector = {}
 HVector.__index = HVector
@@ -104,19 +108,21 @@ end
 -- Zero values in Vector.array that do not exceed kHighsTiny in
 -- magnitude, maintaining index if it is well defined
 function HVector:tight()
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loops)
     local totalCount = 0
     local array = self.array
     local count = self.count
     if count < 0 then
         for i = 0, array.n - 1 do
-            if abs(array[i]) < kHighsTiny then array[i] = 0 end
+            local value = array[i]
+            if value < kHighsTiny and value > kMinusHighsTiny then array[i] = 0 end
         end
     else
         local index = self.index
         for i = 0, count - 1 do
             local my_index = index[i]
             local value = array[my_index]
-            if abs(value) >= kHighsTiny then
+            if value >= kHighsTiny or value <= kMinusHighsTiny then
                 index[totalCount] = my_index
                 totalCount = totalCount + 1
             else
@@ -202,6 +208,7 @@ function HVector:saxpy(pivotX, pivot)
     local pivotCount = pivot.count
     local pivotIndex = pivot.index
     local pivotArray = pivot.array
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
 
     for k = 0, pivotCount - 1 do
         local iRow = pivotIndex[k]
@@ -211,7 +218,7 @@ function HVector:saxpy(pivotX, pivot)
             workIndex[workCount] = iRow
             workCount = workCount + 1
         end
-        workArray[iRow] = (abs(x1) < kHighsTiny) and kHighsZero or x1
+        workArray[iRow] = (x1 < kHighsTiny and x1 > kMinusHighsTiny) and kHighsZero or x1
     end
     self.count = workCount
 end

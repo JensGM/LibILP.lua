@@ -3694,8 +3694,13 @@ function HighsDomain:propagate()
     if not havePropagationRows(self) then return false end
 
     -- std::unique_ptr<HighsDomainChange[]> changedbounds(new HighsDomainChange[changedboundsize]):
-    -- a table; its entries are written before they are read
-    local changedbounds = {}
+    -- a table; its entries are written before they are read. The table of
+    -- this domain's last call is used again (taken from the domain while
+    -- this call runs, so that a call made from inside it gets a new one, and
+    -- given back at the end): no slot is read before this call writes it,
+    -- and the slots keep nothing a later read could see
+    local changedbounds = self.propChangedBounds_ or {}
+    self.propChangedBounds_ = nil
 
     while havePropagationRows(self) do
         H.tick() -- (the port's yield point)
@@ -3863,6 +3868,7 @@ function HighsDomain:propagate()
         end
     end
 
+    self.propChangedBounds_ = changedbounds
     return true
 end
 

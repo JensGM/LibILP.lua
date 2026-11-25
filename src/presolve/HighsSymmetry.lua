@@ -42,6 +42,7 @@ local hash_words = HighsHashHelpers.hash_words
 local yieldWork = 0
 local u64add = H.u64.add
 local u64lt = H.u64.lt
+local u64sub, u64shl = H.u64.sub, H.u64.shl
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
 local HighsBoundType = H.HighsBoundType or { kLower = 0, kUpper = 1 }
@@ -51,6 +52,36 @@ local band = bit.band
 local setmetatable = setmetatable
 
 local TWO32 = 4294967296
+
+-- HighsHashHelpers::sparse_combine(hash, index, value) in two parts, for the
+-- loops that combine many values with the same index (cell): the factor
+-- modexp_M61(c[index & 63] & M61(), (index >> 6) + 1) depends on the index
+-- alone, so it is computed once per index (combinePower) and each value is
+-- then combined with it (combineWithPower). The steps are those of
+-- sparse_combine in util/HighsHash.lua, in the same order, on exact integers.
+local TWO29 = 536870912
+local M61_HI, M61_LO = 0x1fffffff, 0xffffffff
+local hash_c_hi, hash_c_lo = HighsHashHelpers.c_hi, HighsHashHelpers.c_lo
+local modexp_M61, multiply_modM61 = HighsHashHelpers.modexp_M61, HighsHashHelpers.multiply_modM61
+
+local function combinePower(index)
+    local i = index % 64
+    return modexp_M61(hash_c_hi[i] % TWO29, hash_c_lo[i], math.floor(index / 64) + 1)
+end
+
+-- the hash (hhi, hlo) combined with the value (0, value_lo) and the factor (thi, tlo)
+local function combineWithPower(hhi, hlo, thi, tlo, value_lo)
+    -- value = ((value << 1) & M61()) | 1;
+    local vhi, vlo = u64shl(0, value_lo, 1)
+    vhi = vhi % TWO29
+    vlo = vlo + 1 -- the low bit is zero after the shift
+    thi, tlo = multiply_modM61(vhi, vlo, thi, tlo)
+    -- hash += ...; hash = (hash >> 61) + (hash & M61()); if (hash >= M61()) hash -= M61();
+    hhi, hlo = u64add(hhi, hlo, thi, tlo)
+    hhi, hlo = u64add(0, math.floor(hhi / TWO29), hhi % TWO29, hlo)
+    if not u64lt(hhi, hlo, M61_HI, M61_LO) then hhi, hlo = u64sub(hhi, hlo, M61_HI, M61_LO) end
+    return hhi, hlo
+end
 
 --------------------------------------------------------------------------
 -- helpers for the algorithms of <algorithm> on ranges of a vector
@@ -1136,10 +1167,15 @@ function HighsSymmetryDetection:initializeHashValues()
     for i = 0, self.numVertices - 1 do
         if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local cell = self.vertexToCell[i]
-        for j = Gstart[i], Gend[i] - 1 do
-            if (j - Gstart[i]) % 32 == 31 then H.tick() end -- (the port's yield point: a long row)
-            local h = vertexHash:index(Gedge[j].first).value_
-            h.hi, h.lo = sparse_combine(h.hi, h.lo, cell, 0, Gedge[j].second)
+        local start, stop = Gstart[i], Gend[i]
+        -- (sparse_combine(h, cell, value) with its factor for cell computed once)
+        local thi, tlo
+        if start < stop then thi, tlo = combinePower(cell) end
+        for j = start, stop - 1 do
+            if (j - start) % 32 == 31 then H.tick() end -- (the port's yield point: a long row)
+            local edge = Gedge[j]
+            local h = vertexHash:index(edge.first).value_
+            h.hi, h.lo = combineWithPower(h.hi, h.lo, thi, tlo, edge.second)
         end
         self:markCellForRefinement(cell)
     end
@@ -1159,6 +1195,8 @@ function HighsSymmetryDetection:updateCellMembership(i, cell, markForRefinement)
             local Gedge = self.Gedge
             local currentPartitionLinks = self.currentPartitionLinks
             local vertexHash = self.vertexHash
+            -- (sparse_combine(h, cell, value) with its factor for cell computed at the first use)
+            local thi, tlo
             for j = self.Gstart[vertex], self.Gend[vertex] - 1 do
                 local edge = Gedge[j]
                 local edgeDestinationCell = vertexToCell[edge.first]
@@ -1166,7 +1204,8 @@ function HighsSymmetryDetection:updateCellMembership(i, cell, markForRefinement)
                     yieldWork = yieldWork + 1
                     if yieldWork >= 32 then yieldWork = 0; H.tick() end -- (the port's yield point)
                     local h = vertexHash:index(edge.first).value_
-                    h.hi, h.lo = sparse_combine(h.hi, h.lo, cell, 0, edge.second)
+                    if thi == nil then thi, tlo = combinePower(cell) end
+                    h.hi, h.lo = combineWithPower(h.hi, h.lo, thi, tlo, edge.second)
                     self:markCellForRefinement(edgeDestinationCell)
                 end
             end

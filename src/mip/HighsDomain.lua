@@ -61,6 +61,7 @@ local CD = HighsCDouble.new
 local pairAdd, pairTimesNum, pairMinus, pairMinusNum, pairNumMinus, pairPlusNum, pairDivNum, pairAbs =
     HighsCDouble.pairAdd, HighsCDouble.pairTimesNum, HighsCDouble.pairMinus, HighsCDouble.pairMinusNum,
     HighsCDouble.pairNumMinus, HighsCDouble.pairPlusNum, HighsCDouble.pairDivNum, HighsCDouble.pairAbs
+local pairSub = HighsCDouble.pairSub
 local pairFloor, pairCeil, pairRenormalize = HighsCDouble.pairFloor, HighsCDouble.pairCeil, HighsCDouble.pairRenormalize
 local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
 local kHighsInf = H.kHighsInf
@@ -1670,16 +1671,21 @@ function ObjectivePropagation:updateActivityLbChange(col, oldbound, newbound)
 
     local partitionPos = self.objFunc:getColCliquePartition(col)
     if partitionPos == -1 then
+        -- (objectiveLower:sub/add(CD(bound) * cost[col]) on pairs: the product
+        -- is pairTimesNum, the update pairSub/pairAdd, as in tuning 2)
+        local objectiveLower = self.objectiveLower
         if oldbound == -kHighsInf then
             self.numInfObjLower = self.numInfObjLower - 1
         else
-            self.objectiveLower:sub(CD(oldbound) * cost[col])
+            local phi, plo = pairTimesNum(oldbound, 0.0, cost[col])
+            objectiveLower.hi, objectiveLower.lo = pairSub(objectiveLower.hi, objectiveLower.lo, phi, plo)
         end
 
         if newbound == -kHighsInf then
             self.numInfObjLower = self.numInfObjLower + 1
         else
-            self.objectiveLower:add(CD(newbound) * cost[col])
+            local phi, plo = pairTimesNum(newbound, 0.0, cost[col])
+            objectiveLower.hi, objectiveLower.lo = pairAdd(objectiveLower.hi, objectiveLower.lo, phi, plo)
         end
 
         self:debugCheckObjectiveLower()
@@ -1722,16 +1728,20 @@ function ObjectivePropagation:updateActivityUbChange(col, oldbound, newbound)
 
     local partitionPos = self.objFunc:getColCliquePartition(col)
     if partitionPos == -1 then
+        -- (on pairs, as in updateActivityLbChange)
+        local objectiveLower = self.objectiveLower
         if oldbound == kHighsInf then
             self.numInfObjLower = self.numInfObjLower - 1
         else
-            self.objectiveLower:sub(CD(oldbound) * cost[col])
+            local phi, plo = pairTimesNum(oldbound, 0.0, cost[col])
+            objectiveLower.hi, objectiveLower.lo = pairSub(objectiveLower.hi, objectiveLower.lo, phi, plo)
         end
 
         if newbound == kHighsInf then
             self.numInfObjLower = self.numInfObjLower + 1
         else
-            self.objectiveLower:add(CD(newbound) * cost[col])
+            local phi, plo = pairTimesNum(newbound, 0.0, cost[col])
+            objectiveLower.hi, objectiveLower.lo = pairAdd(objectiveLower.hi, objectiveLower.lo, phi, plo)
         end
 
         self:debugCheckObjectiveLower()

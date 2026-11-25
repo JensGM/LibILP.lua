@@ -31,6 +31,8 @@ local HighsCDouble = H.HighsCDouble
 local pairAdd, pairAddNum, pairSubNum, pairTimesNum, pairPlusNum, pairMinusNum, pairNumMinus, pairDivNum =
     HighsCDouble.pairAdd, HighsCDouble.pairAddNum, HighsCDouble.pairSubNum, HighsCDouble.pairTimesNum,
     HighsCDouble.pairPlusNum, HighsCDouble.pairMinusNum, HighsCDouble.pairNumMinus, HighsCDouble.pairDivNum
+local pairPlus, pairMinus, pairTimes, pairDiv, pairSub =
+    HighsCDouble.pairPlus, HighsCDouble.pairMinus, HighsCDouble.pairTimes, HighsCDouble.pairDiv, HighsCDouble.pairSub
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
@@ -420,31 +422,34 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     local comp = function(a, b) return vals[a] > vals[b] end
     H.pdqsort_branchless(cover, 0, cover.n, comp)
 
-    local a = vec()
-    local u = vec()
-    local m = vec()
+    -- (the vectors of HighsCDouble a, u, m are held as pairs of number
+    -- arrays ahi, alo and so on, with their sizes an and un (u and m always
+    -- have the same size); none of their entries is handed out. So are the
+    -- HighsCDouble locals below; the sums usum, msum are pairs too)
+    local ahi, alo = {}, {}
+    local uhi, ulo = {}, {}
+    local mhi, mlo = {}, {}
 
-    -- (the HighsCDouble sums usum, msum as pairs; the vector entries are tables)
     local ushi, uslo = 0.0, 0.0 -- usum = HighsCDouble.new(0.0)
     local mshi, mslo = 0.0, 0.0 -- msum = HighsCDouble.new(0.0)
     -- set up the partial sums of the upper bounds, and the contributions
     for c = 0, coversize - 1 do
         local i = cover[c]
 
-        u[c] = HighsCDouble.new(ushi, uslo) -- HighsCDouble.new(usum)
-        m[c] = HighsCDouble.new(mshi, mslo) -- HighsCDouble.new(msum)
-        a[c] = HighsCDouble.new(vals[i])
+        uhi[c], ulo[c] = ushi, uslo -- u.push_back(usum)
+        mhi[c], mlo[c] = mshi, mslo -- m.push_back(msum)
+        ahi[c], alo[c] = vals[i], 0.0 -- a.push_back(vals[i])
         local ub = upper[i]
         ushi, uslo = pairAddNum(ushi, uslo, ub) -- usum:add(ub)
         -- msum:add(ub * a[c]): ub * a[c] is times(a[c], ub)
-        local th, tl = pairTimesNum(a[c].hi, a[c].lo, ub)
+        local th, tl = pairTimesNum(ahi[c], alo[c], ub)
         mshi, mslo = pairAdd(mshi, mslo, th, tl)
     end
-    a.n = coversize
+    local an = coversize
 
-    u[coversize] = HighsCDouble.new(ushi, uslo)
-    m[coversize] = HighsCDouble.new(mshi, mslo)
-    u.n, m.n = coversize + 1, coversize + 1
+    uhi[coversize], ulo[coversize] = ushi, uslo
+    mhi[coversize], mlo[coversize] = mshi, mslo
+    local un = coversize + 1
 
     -- determine which variable in the cover we want to create the MIR inequality
     -- from which we lift we try to select a variable to have the highest chance
@@ -494,8 +499,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
                     end
                     local cplusend = lo
 
-                    local mc = m[cplusend]
-                    local mchi, mclo = mc.hi, mc.lo -- mcplus = HighsCDouble.new(m[cplusend])
+                    local mchi, mclo = mhi[cplusend], mlo[cplusend] -- mcplus = HighsCDouble.new(m[cplusend])
                     if i < cplusend then mchi, mclo = pairSubNum(mchi, mclo, mju) end -- mcplus:sub(mju)
 
                     -- jlVal = (mcplus + eta * vals[j]):double(), eta * vals[j] a double
@@ -516,53 +520,88 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     if lpos == -1 then return false end
 
     l = cover[lpos]
-    local al = HighsCDouble.new(vals[l])
+    local alhi, allo = vals[l], 0.0 -- al = HighsCDouble.new(vals[l])
     local upperl = upper[l]
-    local mlu = upperl * al
-    local mu = mlu - lambda
+    -- mlu = upperl * al: times(al, upperl)
+    local mluhi, mlulo = pairTimesNum(alhi, allo, upperl)
+    local lamhi, lamlo = lambda.hi, lambda.lo
+    local muhi, mulo = pairMinus(mluhi, mlulo, lamhi, lamlo) -- mu = mlu - lambda
 
-    vecResize(a, bestlCplusend)
+    -- a.resize(bestlCplusend), cover.resize(bestlCplusend), u and m .resize(bestlCplusend + 1)
+    an = bestlCplusend
     vecResize(cover, bestlCplusend)
-    vecResize(u, bestlCplusend + 1)
-    vecResize(m, bestlCplusend + 1)
+    un = bestlCplusend + 1
 
     if lpos < bestlCplusend then
-        eraseAt(a, lpos)
+        -- a.erase(a.begin() + lpos)
+        for q = lpos, an - 2 do ahi[q], alo[q] = ahi[q + 1], alo[q + 1] end
+        an = an - 1
         eraseAt(cover, lpos)
-        eraseAt(u, lpos + 1)
-        eraseAt(m, lpos + 1)
+        -- u.erase(u.begin() + lpos + 1), m.erase(m.begin() + lpos + 1)
+        for q = lpos + 1, un - 2 do
+            uhi[q], ulo[q] = uhi[q + 1], ulo[q + 1]
+            mhi[q], mlo[q] = mhi[q + 1], mlo[q + 1]
+        end
+        un = un - 1
         for i = lpos + 1, bestlCplusend - 1 do
-            u[i]:sub(upperl)
-            m[i]:sub(mlu)
+            uhi[i], ulo[i] = pairSubNum(uhi[i], ulo[i], upperl) -- u[i]:sub(upperl)
+            mhi[i], mlo[i] = pairSub(mhi[i], mlo[i], mluhi, mlulo) -- m[i]:sub(mlu)
         end
     end
 
-    local cplussize = a.n
+    local cplussize = an
 
-    local mudival = (mu / al):double()
+    local mudival
+    do
+        local dhi, dlo = pairDiv(muhi, mulo, alhi, allo)
+        mudival = dhi + dlo -- (mu / al):double()
+    end
     local eta = math_ceil(mudival)
-    local r = mu - math_floor(mudival) * HighsCDouble.new(al)
+    -- r = mu - math_floor(mudival) * HighsCDouble.new(al): times(al, floor(mudival))
+    local rhi, rlo
+    do
+        local thi, tlo = pairTimesNum(alhi, allo, math_floor(mudival))
+        rhi, rlo = pairMinus(muhi, mulo, thi, tlo)
+    end
     -- we multiply with r and it is important that it does not flip the sign
     -- so we safe guard against tiny numerical errors here
-    if r:lt(0) then r = HighsCDouble.new(0) end
+    if rhi + rlo < 0 then rhi, rlo = 0.0, 0.0 end -- r:lt(0), r = HighsCDouble.new(0)
 
-    local ulminusetaplusone = HighsCDouble.new(upperl) - eta + 1.0
-    local cplusthreshold = ulminusetaplusone * al
+    -- ulminusetaplusone = HighsCDouble.new(upperl) - eta + 1.0
+    local uehi, uelo = pairMinusNum(upperl, 0.0, eta)
+    uehi, uelo = pairPlusNum(uehi, uelo, 1.0)
+    -- cplusthreshold = ulminusetaplusone * al
+    local cthi, ctlo = pairTimes(uehi, uelo, alhi, allo)
+    -- al - r, the same value wherever it is computed below
+    local amrhi, amrlo = pairMinus(alhi, allo, rhi, rlo)
+    local aldbl = alhi + allo -- al:double()
 
     local kmin = math_floor(eta - upperl - 0.5)
 
     local phi_l = function(av)
-        local k = math_min(trunc(av / al:double()), -1)
+        local k = math_min(trunc(av / aldbl), -1)
 
         while k >= kmin do
             if k % 64 == 0 then H.tick() end -- (the port's yield point)
-            if av >= (k * al + r):double() then return (av - (k + 1) * r):double() end
+            -- k * al: times(al, k)
+            local kahi, kalo = pairTimesNum(alhi, allo, k)
+            local xhi, xlo = pairPlus(kahi, kalo, rhi, rlo) -- k * al + r
+            if av >= xhi + xlo then
+                -- av - (k + 1) * r
+                local thi, tlo = pairTimesNum(rhi, rlo, k + 1)
+                thi, tlo = pairNumMinus(av, thi, tlo)
+                return thi + tlo
+            end
 
-            if av >= (k * al):double() then return (k * (al - r)):double() end
+            if av >= kahi + kalo then
+                local thi, tlo = pairTimesNum(amrhi, amrlo, k) -- k * (al - r)
+                return thi + tlo
+            end
             k = k - 1
         end
 
-        return (kmin * (al - r)):double()
+        local thi, tlo = pairTimesNum(amrhi, amrlo, kmin) -- kmin * (al - r)
+        return thi + tlo
     end
 
     local kmax = math_floor(upperl - eta + 0.5)
@@ -570,44 +609,111 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     local gamma_l = function(z)
         for i = 0, cplussize - 1 do
             local upperi = trunc(upper[cover[i]])
+            local aihi, ailo = ahi[i], alo[i]
 
             for h = 0, upperi do
                 if h % 32 == 31 then H.tick() end -- (the port's yield point)
-                local mih = m[i] + h * a[i]
-                local uih = u[i] + h
-                local mihplusdeltai = mih + a[i] - cplusthreshold
-                if z <= mihplusdeltai:double() then return (uih * ulminusetaplusone * (al - r)):double() end
+                -- mih = m[i] + h * a[i]: h * a[i] is times(a[i], h)
+                local mihhi, mihlo = pairTimesNum(aihi, ailo, h)
+                mihhi, mihlo = pairPlus(mhi[i], mlo[i], mihhi, mihlo)
+                -- uih = u[i] + h
+                local uihhi, uihlo = pairPlusNum(uhi[i], ulo[i], h)
+                -- mihplusdeltai = mih + a[i] - cplusthreshold
+                local mdhi, mdlo = pairPlus(mihhi, mihlo, aihi, ailo)
+                mdhi, mdlo = pairMinus(mdhi, mdlo, cthi, ctlo)
+                if z <= mdhi + mdlo then
+                    -- uih * ulminusetaplusone * (al - r)
+                    local thi, tlo = pairTimes(uihhi, uihlo, uehi, uelo)
+                    thi, tlo = pairTimes(thi, tlo, amrhi, amrlo)
+                    return thi + tlo
+                end
 
-                local k = trunc(((z - mihplusdeltai) / al):double()) - 1
+                -- k = trunc(((z - mihplusdeltai) / al):double()) - 1
+                local k
+                do
+                    local thi, tlo = pairNumMinus(z, mdhi, mdlo)
+                    thi, tlo = pairDiv(thi, tlo, alhi, allo)
+                    k = trunc(thi + tlo) - 1
+                end
                 while k <= kmax do
                     if k % 64 == 0 then H.tick() end -- (the port's yield point)
-                    if z <= (mihplusdeltai + k * al + r):double() then
-                        return ((uih * ulminusetaplusone + k) * (al - r)):double()
+                    -- mihplusdeltai + k * al + r
+                    local thi, tlo = pairTimesNum(alhi, allo, k)
+                    thi, tlo = pairPlus(mdhi, mdlo, thi, tlo)
+                    thi, tlo = pairPlus(thi, tlo, rhi, rlo)
+                    if z <= thi + tlo then
+                        -- (uih * ulminusetaplusone + k) * (al - r)
+                        thi, tlo = pairTimes(uihhi, uihlo, uehi, uelo)
+                        thi, tlo = pairPlusNum(thi, tlo, k)
+                        thi, tlo = pairTimes(thi, tlo, amrhi, amrlo)
+                        return thi + tlo
                     end
 
-                    if z <= (mihplusdeltai + (k + 1) * al):double() then
-                        return ((uih * ulminusetaplusone) * (al - r) + z - mih - a[i] + cplusthreshold -
-                            (k + 1) * r):double()
+                    -- mihplusdeltai + (k + 1) * al
+                    thi, tlo = pairTimesNum(alhi, allo, k + 1)
+                    thi, tlo = pairPlus(mdhi, mdlo, thi, tlo)
+                    if z <= thi + tlo then
+                        -- (uih * ulminusetaplusone) * (al - r) + z - mih - a[i] + cplusthreshold - (k + 1) * r
+                        thi, tlo = pairTimes(uihhi, uihlo, uehi, uelo)
+                        thi, tlo = pairTimes(thi, tlo, amrhi, amrlo)
+                        thi, tlo = pairPlusNum(thi, tlo, z)
+                        thi, tlo = pairMinus(thi, tlo, mihhi, mihlo)
+                        thi, tlo = pairMinus(thi, tlo, aihi, ailo)
+                        thi, tlo = pairPlus(thi, tlo, cthi, ctlo)
+                        local khi, klo = pairTimesNum(rhi, rlo, k + 1)
+                        thi, tlo = pairMinus(thi, tlo, khi, klo)
+                        return thi + tlo
                     end
                     k = k + 1
                 end
             end
         end
 
-        local p = trunc(((z - m[cplussize]) / al):double()) - 1
+        local mchi, mclo = mhi[cplussize], mlo[cplussize]
+        -- p = trunc(((z - m[cplussize]) / al):double()) - 1
+        local p
+        do
+            local thi, tlo = pairNumMinus(z, mchi, mclo)
+            thi, tlo = pairDiv(thi, tlo, alhi, allo)
+            p = trunc(thi + tlo) - 1
+        end
         while true do
-            if z <= (m[cplussize] + p * al + r):double() then
-                return ((u[cplussize] * ulminusetaplusone + p) * (al - r)):double()
+            -- m[cplussize] + p * al + r
+            local thi, tlo = pairTimesNum(alhi, allo, p)
+            thi, tlo = pairPlus(mchi, mclo, thi, tlo)
+            thi, tlo = pairPlus(thi, tlo, rhi, rlo)
+            if z <= thi + tlo then
+                -- (u[cplussize] * ulminusetaplusone + p) * (al - r)
+                thi, tlo = pairTimes(uhi[cplussize], ulo[cplussize], uehi, uelo)
+                thi, tlo = pairPlusNum(thi, tlo, p)
+                thi, tlo = pairTimes(thi, tlo, amrhi, amrlo)
+                return thi + tlo
             end
 
-            if z <= (m[cplussize] + (p + 1) * al):double() then
-                return ((u[cplussize] * ulminusetaplusone) * (al - r) + z - m[cplussize] - (p + 1) * r):double()
+            -- m[cplussize] + (p + 1) * al
+            thi, tlo = pairTimesNum(alhi, allo, p + 1)
+            thi, tlo = pairPlus(mchi, mclo, thi, tlo)
+            if z <= thi + tlo then
+                -- (u[cplussize] * ulminusetaplusone) * (al - r) + z - m[cplussize] - (p + 1) * r
+                thi, tlo = pairTimes(uhi[cplussize], ulo[cplussize], uehi, uelo)
+                thi, tlo = pairTimes(thi, tlo, amrhi, amrlo)
+                thi, tlo = pairPlusNum(thi, tlo, z)
+                thi, tlo = pairMinus(thi, tlo, mchi, mclo)
+                local khi, klo = pairTimesNum(rhi, rlo, p + 1)
+                thi, tlo = pairMinus(thi, tlo, khi, klo)
+                return thi + tlo
             end
             p = p + 1
         end
     end
 
-    self.rhs = (HighsCDouble.new(upperl) - eta) * r - lambda
+    -- self.rhs = (HighsCDouble.new(upperl) - eta) * r - lambda
+    do
+        local thi, tlo = pairMinusNum(upperl, 0.0, eta)
+        thi, tlo = pairTimes(thi, tlo, rhi, rlo)
+        thi, tlo = pairMinus(thi, tlo, lamhi, lamlo)
+        self.rhs = HighsCDouble.new(thi, tlo)
+    end
     self.integralSupport = true
     self.integralCoefficients = false
     for i = 0, rowlen - 1 do
@@ -735,10 +841,19 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
         for n = 0, integerinds.n - 1 do
             local j = integerinds[n]
             local scalaj = vals[j] * scale
-            local downaj = fast_floor(scalaj + kHighsTiny)
+            -- downaj = fast_floor(scalaj + kHighsTiny), with trunc, written out
+            local x = scalaj + kHighsTiny
+            local downaj
+            if x >= 0 then downaj = math_floor(x) else downaj = -math_floor(-x) end
+            if x < downaj then downaj = downaj - 1 end
             local fj = scalaj - downaj
             local aj = downaj + stdmax(0.0, (fj - f0) * oneoveroneminusf0)
-            viol, sqrnorm = self:updateViolationAndNorm(j, aj, viol, sqrnorm)
+            -- updateViolationAndNorm(j, aj, viol, sqrnorm) written out
+            local sj = solval[j]
+            viol = viol + aj * sj
+            if not (aj > 0 and sj <= feastol) and not (aj < 0 and sj >= upper[j] - feastol) then
+                sqrnorm = sqrnorm + aj * aj
+            end
         end
 
         -- TODO: Add some minimum violation check, e.g., 0.001 * feastol?
@@ -792,12 +907,18 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
         end
     end
 
-    local scale = 1.0 / HighsCDouble.new(bestdelta)
-    local scalrhs = self.rhs * scale
-    local downrhs = math_floor(scalrhs:double())
+    -- (the HighsCDouble locals below as pairs)
+    -- scale = 1.0 / HighsCDouble.new(bestdelta)
+    local shi, slo = pairDiv(1.0, 0.0, bestdelta, 0.0)
+    -- scalrhs = self.rhs * scale
+    local srhi, srlo = pairTimes(self.rhs.hi, self.rhs.lo, shi, slo)
+    local downrhs = math_floor(srhi + srlo)
 
-    local f0 = scalrhs - downrhs
-    local oneoveroneminusf0 = 1.0 / (1.0 - f0)
+    local f0hi, f0lo = pairMinusNum(srhi, srlo, downrhs) -- f0 = scalrhs - downrhs
+    -- oneoveroneminusf0 = 1.0 / (1.0 - f0)
+    local oohi, oolo = pairNumMinus(1.0, f0hi, f0lo)
+    oohi, oolo = pairDiv(1.0, 0.0, oohi, oolo)
+    local f0dbl = f0hi + f0lo
 
     self.rhs = HighsCDouble.new(downrhs * bestdelta)
     self.integralSupport = true
@@ -808,17 +929,31 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
                 if vals[j] > 0.0 then
                     vals[j] = 0.0
                 else
-                    vals[j] = (vals[j] * oneoveroneminusf0):double()
+                    -- (vals[j] * oneoveroneminusf0):double(): times(oneoveroneminusf0, vals[j])
+                    local thi, tlo = pairTimesNum(oohi, oolo, vals[j])
+                    vals[j] = thi + tlo
                     self.integralSupport = false
                 end
             else
-                local scalaj = scale * vals[j]
-                local downaj = math_floor((scalaj + kHighsTiny):double())
-                local fj = scalaj - downaj
-                local aj = HighsCDouble.new(downaj)
-                if fj:gt(f0) then aj:add((fj - f0) * oneoveroneminusf0) end
+                -- scalaj = scale * vals[j]: times(scale, vals[j])
+                local sjhi, sjlo = pairTimesNum(shi, slo, vals[j])
+                local downaj
+                do
+                    local thi, tlo = pairPlusNum(sjhi, sjlo, kHighsTiny)
+                    downaj = math_floor(thi + tlo)
+                end
+                local fjhi, fjlo = pairMinusNum(sjhi, sjlo, downaj) -- fj = scalaj - downaj
+                local ajhi, ajlo = downaj, 0.0 -- aj = HighsCDouble.new(downaj)
+                if fjhi + fjlo > f0dbl then -- fj:gt(f0)
+                    -- aj:add((fj - f0) * oneoveroneminusf0)
+                    local thi, tlo = pairMinus(fjhi, fjlo, f0hi, f0lo)
+                    thi, tlo = pairTimes(thi, tlo, oohi, oolo)
+                    ajhi, ajlo = pairAdd(ajhi, ajlo, thi, tlo)
+                end
 
-                vals[j] = (aj * bestdelta):double()
+                -- (aj * bestdelta):double()
+                local thi, tlo = pairTimesNum(ajhi, ajlo, bestdelta)
+                vals[j] = thi + tlo
             end
         end
     end
@@ -1476,8 +1611,14 @@ function HighsCutGeneration:tryGenerateCut(inds_, vals_, hasUnboundedInts, hasGe
         -- compute violation and squared norm
         local violation = -self.rhs:double()
         local sqrnorm = 0.0
+        -- (updateViolationAndNorm(i, vals[i], violation, sqrnorm) written out)
+        local vals, solval, upper, feastol = self.vals, self.solval, self.upper, self.feastol
         for i = 0, self.rowlen - 1 do
-            violation, sqrnorm = self:updateViolationAndNorm(i, self.vals[i], violation, sqrnorm)
+            local aj, si = vals[i], solval[i]
+            violation = violation + aj * si
+            if not (aj > 0 and si <= feastol) and not (aj < 0 and si >= upper[i] - feastol) then
+                sqrnorm = sqrnorm + aj * aj
+            end
         end
 
         -- compute efficacy (distance cut off)

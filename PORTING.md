@@ -561,6 +561,17 @@ source.
      `variableType()`. `TestCliqueCutOracle` overrides that method, so the
      rewrite would have changed behaviour.
    - Time: within noise on these models.
+4. **Feasibility jump: lambdas and score written out.**
+   - What changed:
+     - The `forEachMove` lambdas become their bodies, run on
+       `self.jumpMove.moves[v]`. A lambda called at once with the same
+       arguments does the same thing as its body in place.
+     - `bestMove` reads a move's score without building a Move table.
+     - `score`'s `stdmax(0., d)` is written out with its tests in C++'s
+       order. NaN is tested with the game-safe form of `H.isnan`; the test
+       on the constant 0 is dropped, because 0 is never NaN.
+     - `updateValue` reuses its pair tables and bound scratch.
+   - Time on planner_2: 0.61 to 0.50; lot_small_s1: 0.88 to 0.70.
 
 ## Listed differences from HiGHS
 

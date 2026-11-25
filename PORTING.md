@@ -495,6 +495,46 @@ column added into a dense vector, 100 million updates): C 0.036 s, LuaJIT
 interpreter, so the port is expected to run 50 to 100 times slower than HiGHS
 for the same steps, and it works in part of each frame only.
 
+### Hand-tuned code
+
+Allowed by the maintainer on 2026-11-24: equivalent rewrites of hot code
+into faster Lua, made on branches and merged only when proven equivalent.
+The rewrite must keep HiGHS's arithmetic, the same floating-point operations
+in the same order. It must also keep every call that a test or a subclass
+can override. It may drop helper calls, temporary tables and repeated reads
+of values that cannot change in between.
+
+Each tuning below was proven on its branch against the snapshot it started
+from (branch `snapshot/2026-11-24`):
+
+- **Traces:** solve traces (`tests/bench/tracecompare.sh`) byte-identical
+  on planner_1, planner_2, lot_small_s1, knap_small_s1, 25fv47 and bell5,
+  from the source and from the build output. From `Write out
+  propagateRowUpper/Lower on pairs` on, planner_1 and planner_2 were also
+  traced under Craftfolio's settings.
+- **Suite:** every case line of `tests/ported.lua` identical, check counts
+  included, from the source and from the build output.
+- **Conformance:** `tests/conform.lua` clean.
+- **Lua 5.1:** the long test files on `/usr/bin/lua-5.1`: 178 case lines,
+  identical.
+
+Times are on lua-5.1, as a share of the snapshot's time for the faithful
+source.
+
+1. **HighsCDouble: two_sum, split and two_product written out.**
+   - What changed: the operators and methods compute the error-free
+     transformations in place. They build their results with a table
+     constructor and `setmetatable` instead of calling `new`.
+   - Why it is equivalent: the same operations in the same order give the
+     same bits, and the result table has the same fields and metatable.
+   - Extra check: a differential test of every operation against the old
+     file, over 7 million operands with -0, infinities and NaN, found no
+     difference.
+   - Build step: `local function double` stays, because the build's
+     cdscalar pass checks the text of the functions it copies;
+     `CD_FINGERPRINT` in `tools/build.lua` holds the new text.
+   - Time on planner_1: 13.8 s to 10.5 s.
+
 ## Listed differences from HiGHS
 
 - One thread: parallel strong branching, PAMI and task spawning run in order.

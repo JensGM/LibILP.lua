@@ -18,6 +18,12 @@
 -- `x == 0` between a table and a number is simply false: so `<`, `<=` and `==`
 -- may be written between two HighsCDouble, but a comparison with a number
 -- must use the methods (or x:double()).
+--
+-- For speed in Lua, the operations after `set` write two_sum, split and
+-- two_product out in place (a call costs more than their flops) and make
+-- their results with the table constructor directly: every floating-point
+-- operation, its operands and their order are those of the helpers, step by
+-- step (the comments name the calls written out).
 local H = LibILP.highs
 
 local HighsCDouble = {}
@@ -72,18 +78,19 @@ function HighsCDouble.new(hi, lo)
     return setmetatable({ hi = hi or 0.0, lo = lo or 0.0 }, HighsCDouble)
 end
 
-local new = HighsCDouble.new
-
 -- explicit operator double(); as a plain function it also accepts a number
 function HighsCDouble.double(self)
     if type(self) == "number" then return self end
     return self.hi + self.lo
 end
 
+-- (the comparisons below write this out; the function stays because
+-- tools/build.lua's cdscalar checks its text)
 local function double(v)
     if type(v) == "number" then return v end
     return v.hi + v.lo
 end
+HighsCDouble.doubleOf = double
 
 -- operator=: takes the value of v, a number or a HighsCDouble
 function HighsCDouble:set(v)
@@ -98,13 +105,19 @@ end
 -- operator+=
 function HighsCDouble:add(v)
     if type(v) == "number" then
-        local c
-        self.hi, c = two_sum(v, self.hi)
-        self.lo = self.lo + c
+        -- self.hi, c = two_sum(v, self.hi); self.lo = self.lo + c
+        local b = self.hi
+        local x = v + b
+        local z = x - v
+        self.hi = x
+        self.lo = self.lo + ((v - (x - z)) + (b - z))
     else
-        local c
-        self.hi, c = two_sum(v.hi, self.hi)
-        self.lo = self.lo + c
+        -- self.hi, c = two_sum(v.hi, self.hi); self.lo = self.lo + c; self.lo = self.lo + v.lo
+        local a, b = v.hi, self.hi
+        local x = a + b
+        local z = x - a
+        self.hi = x
+        self.lo = self.lo + ((a - (x - z)) + (b - z))
         self.lo = self.lo + v.lo
     end
     return self
@@ -113,13 +126,19 @@ end
 -- operator-=
 function HighsCDouble:sub(v)
     if type(v) == "number" then
-        local c
-        self.hi, c = two_sum(-v, self.hi)
-        self.lo = self.lo + c
+        -- self.hi, c = two_sum(-v, self.hi); self.lo = self.lo + c
+        local a, b = -v, self.hi
+        local x = a + b
+        local z = x - a
+        self.hi = x
+        self.lo = self.lo + ((a - (x - z)) + (b - z))
     else
-        local c
-        self.hi, c = two_sum(-v.hi, self.hi)
-        self.lo = self.lo + c
+        -- self.hi, c = two_sum(-v.hi, self.hi); self.lo = self.lo + c; self.lo = self.lo - v.lo
+        local a, b = -v.hi, self.hi
+        local x = a + b
+        local z = x - a
+        self.hi = x
+        self.lo = self.lo + ((a - (x - z)) + (b - z))
         self.lo = self.lo - v.lo
     end
     return self
@@ -129,14 +148,44 @@ end
 function HighsCDouble:mul(v)
     if type(v) == "number" then
         local c = self.lo * v
-        self.hi, self.lo = two_product(self.hi, v)
-        self:add(c)
+        -- hi, lo = two_product(self.hi, v)
+        local a = self.hi
+        local hi = a * v
+        local s = factor * a
+        local a1 = s - (s - a)
+        local a2 = a - a1
+        s = factor * v
+        local b1 = s - (s - v)
+        local b2 = v - b1
+        local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        -- self:add(c): two_sum(c, hi)
+        local x = c + hi
+        local z = x - c
+        self.hi = x
+        self.lo = lo + ((c - (x - z)) + (hi - z))
     else
         local c1 = self.hi * v.lo
         local c2 = self.lo * v.hi
-        self.hi, self.lo = two_product(self.hi, v.hi)
-        self:add(c1)
-        self:add(c2)
+        -- hi, lo = two_product(self.hi, v.hi)
+        local a, b = self.hi, v.hi
+        local hi = a * b
+        local s = factor * a
+        local a1 = s - (s - a)
+        local a2 = a - a1
+        s = factor * b
+        local b1 = s - (s - b)
+        local b2 = b - b1
+        local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        -- self:add(c1)
+        local x = c1 + hi
+        local z = x - c1
+        lo = lo + ((c1 - (x - z)) + (hi - z))
+        hi = x
+        -- self:add(c2)
+        x = c2 + hi
+        z = x - c2
+        self.hi = x
+        self.lo = lo + ((c2 - (x - z)) + (hi - z))
     end
     return self
 end
@@ -144,70 +193,175 @@ end
 -- operator+ (a new value)
 local function plus(a, v)
     if type(v) == "number" then
-        local hi, lo = two_sum(a.hi, v)
-        return new(hi, lo + a.lo)
+        -- hi, lo = two_sum(a.hi, v); new(hi, lo + a.lo)
+        local ahi = a.hi
+        local x = ahi + v
+        local z = x - ahi
+        return setmetatable({ hi = x, lo = ((ahi - (x - z)) + (v - z)) + a.lo }, HighsCDouble)
     end
-    local hi, lo = two_sum(a.hi, v.hi)
-    return new(hi, lo + a.lo + v.lo)
+    -- hi, lo = two_sum(a.hi, v.hi); new(hi, lo + a.lo + v.lo)
+    local ahi, b = a.hi, v.hi
+    local x = ahi + b
+    local z = x - ahi
+    return setmetatable({ hi = x, lo = ((ahi - (x - z)) + (b - z)) + a.lo + v.lo }, HighsCDouble)
 end
 
 -- operator- (a new value)
 local function minus(a, v)
     if type(v) == "number" then
-        local hi, lo = two_sum(a.hi, -v)
-        return new(hi, lo + a.lo)
+        -- hi, lo = two_sum(a.hi, -v); new(hi, lo + a.lo)
+        local ahi, b = a.hi, -v
+        local x = ahi + b
+        local z = x - ahi
+        return setmetatable({ hi = x, lo = ((ahi - (x - z)) + (b - z)) + a.lo }, HighsCDouble)
     end
-    local hi, lo = two_sum(a.hi, -v.hi)
-    return new(hi, lo + a.lo - v.lo)
+    -- hi, lo = two_sum(a.hi, -v.hi); new(hi, lo + a.lo - v.lo)
+    local ahi, b = a.hi, -v.hi
+    local x = ahi + b
+    local z = x - ahi
+    return setmetatable({ hi = x, lo = ((ahi - (x - z)) + (b - z)) + a.lo - v.lo }, HighsCDouble)
 end
 
 -- operator* (a new value)
 local function times(a, v)
     if type(v) == "number" then
-        local hi, lo = two_product(a.hi, v)
-        local res = new(hi, lo)
-        res:add(a.lo * v)
-        return res
+        -- hi, lo = two_product(a.hi, v)
+        local ahi = a.hi
+        local hi = ahi * v
+        local s = factor * ahi
+        local a1 = s - (s - ahi)
+        local a2 = ahi - a1
+        s = factor * v
+        local b1 = s - (s - v)
+        local b2 = v - b1
+        local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        -- res = new(hi, lo); res:add(a.lo * v)
+        local c = a.lo * v
+        local x = c + hi
+        local z = x - c
+        return setmetatable({ hi = x, lo = lo + ((c - (x - z)) + (hi - z)) }, HighsCDouble)
     end
-    local hi, lo = two_product(a.hi, v.hi)
-    local res = new(hi, lo)
-    res:add(a.lo * v.hi)
-    res:add(a.hi * v.lo)
-    return res
+    -- hi, lo = two_product(a.hi, v.hi)
+    local ahi, b = a.hi, v.hi
+    local hi = ahi * b
+    local s = factor * ahi
+    local a1 = s - (s - ahi)
+    local a2 = ahi - a1
+    s = factor * b
+    local b1 = s - (s - b)
+    local b2 = b - b1
+    local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+    -- res = new(hi, lo); res:add(a.lo * v.hi)
+    local c = a.lo * b
+    local x = c + hi
+    local z = x - c
+    lo = lo + ((c - (x - z)) + (hi - z))
+    hi = x
+    -- res:add(a.hi * v.lo)
+    c = ahi * v.lo
+    x = c + hi
+    z = x - c
+    return setmetatable({ hi = x, lo = lo + ((c - (x - z)) + (hi - z)) }, HighsCDouble)
 end
 
--- operator/=
+-- operator/=: d = new(self.hi / w, self.lo / w); c = minus(times(d, v), self);
+-- c.hi = c.hi / w; c.lo = c.lo / w; r = minus(d, c); self.hi, self.lo = r.hi, r.lo,
+-- with w = v (a number) or w = v.hi + v.lo, written out on numbers
 function HighsCDouble:div(v)
     if type(v) == "number" then
-        local d = new(self.hi / v, self.lo / v)
-        local c = minus(times(d, v), self)
-        c.hi = c.hi / v
-        c.lo = c.lo / v
-        local r = minus(d, c)
-        self.hi, self.lo = r.hi, r.lo
+        local dhi, dlo = self.hi / v, self.lo / v
+        -- t = times(d, v): th, tl = two_product(dhi, v); t:add(dlo * v)
+        local th = dhi * v
+        local s = factor * dhi
+        local a1 = s - (s - dhi)
+        local a2 = dhi - a1
+        s = factor * v
+        local b1 = s - (s - v)
+        local b2 = v - b1
+        local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+        local c = dlo * v
+        local x = c + th
+        local z = x - c
+        tl = tl + ((c - (x - z)) + (th - z))
+        th = x
+        -- c = minus(t, self): two_sum(th, -self.hi); lo + tl - self.lo
+        local b = -self.hi
+        x = th + b
+        z = x - th
+        local chi = x
+        local clo = ((th - (x - z)) + (b - z)) + tl - self.lo
+        chi = chi / v
+        clo = clo / v
+        -- r = minus(d, c): two_sum(dhi, -chi); lo + dlo - clo
+        b = -chi
+        x = dhi + b
+        z = x - dhi
+        self.hi, self.lo = x, ((dhi - (x - z)) + (b - z)) + dlo - clo
     else
         local vdbl = v.hi + v.lo
-        local d = new(self.hi / vdbl, self.lo / vdbl)
-        local c = minus(times(d, v), self)
-        c.hi = c.hi / vdbl
-        c.lo = c.lo / vdbl
-        local r = minus(d, c)
-        self.hi, self.lo = r.hi, r.lo
+        local dhi, dlo = self.hi / vdbl, self.lo / vdbl
+        -- t = times(d, v): th, tl = two_product(dhi, v.hi); t:add(dlo * v.hi); t:add(dhi * v.lo)
+        local vhi = v.hi
+        local th = dhi * vhi
+        local s = factor * dhi
+        local a1 = s - (s - dhi)
+        local a2 = dhi - a1
+        s = factor * vhi
+        local b1 = s - (s - vhi)
+        local b2 = vhi - b1
+        local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+        local c = dlo * vhi
+        local x = c + th
+        local z = x - c
+        tl = tl + ((c - (x - z)) + (th - z))
+        th = x
+        c = dhi * v.lo
+        x = c + th
+        z = x - c
+        tl = tl + ((c - (x - z)) + (th - z))
+        th = x
+        -- c = minus(t, self)
+        local b = -self.hi
+        x = th + b
+        z = x - th
+        local chi = x
+        local clo = ((th - (x - z)) + (b - z)) + tl - self.lo
+        chi = chi / vdbl
+        clo = clo / vdbl
+        -- r = minus(d, c)
+        b = -chi
+        x = dhi + b
+        z = x - dhi
+        self.hi, self.lo = x, ((dhi - (x - z)) + (b - z)) + dlo - clo
     end
     return self
 end
 
-HighsCDouble.__unm = function(a) return new(-a.hi, -a.lo) end
+local div = HighsCDouble.div
+
+HighsCDouble.__unm = function(a) return setmetatable({ hi = -a.hi, lo = -a.lo }, HighsCDouble) end
 
 HighsCDouble.__add = function(a, b)
     -- friend operator+(double a, const HighsCDouble& b) { return b + a; }
-    if type(a) == "number" then return plus(b, a) end
+    if type(a) == "number" then
+        -- plus(b, a), a a number
+        local bhi = b.hi
+        local x = bhi + a
+        local z = x - bhi
+        return setmetatable({ hi = x, lo = ((bhi - (x - z)) + (a - z)) + b.lo }, HighsCDouble)
+    end
     return plus(a, b)
 end
 
 HighsCDouble.__sub = function(a, b)
     -- friend operator-(double a, const HighsCDouble& b) { return -b + a; }
-    if type(a) == "number" then return plus(new(-b.hi, -b.lo), a) end
+    if type(a) == "number" then
+        -- plus(new(-b.hi, -b.lo), a), a a number
+        local nhi, nlo = -b.hi, -b.lo
+        local x = nhi + a
+        local z = x - nhi
+        return setmetatable({ hi = x, lo = ((nhi - (x - z)) + (a - z)) + nlo }, HighsCDouble)
+    end
     return minus(a, b)
 end
 
@@ -221,47 +375,76 @@ HighsCDouble.__div = function(a, b)
     -- friend operator/(double a, const HighsCDouble& b) { return HighsCDouble(a) / b; }
     local res
     if type(a) == "number" then
-        res = new(a, 0.0)
+        res = setmetatable({ hi = a, lo = 0.0 }, HighsCDouble)
     else
-        res = new(a.hi, a.lo)
+        res = setmetatable({ hi = a.hi or 0.0, lo = a.lo or 0.0 }, HighsCDouble)
     end
-    return res:div(b)
+    return div(res, b)
 end
 
 -- Comparisons are those of the double values
-function HighsCDouble.gt(a, b) return double(a) > double(b) end
+function HighsCDouble.gt(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a > b
+end
 
-function HighsCDouble.lt(a, b) return double(a) < double(b) end
+function HighsCDouble.lt(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a < b
+end
 
-function HighsCDouble.ge(a, b) return double(a) >= double(b) end
+function HighsCDouble.ge(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a >= b
+end
 
-function HighsCDouble.le(a, b) return double(a) <= double(b) end
+function HighsCDouble.le(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a <= b
+end
 
-function HighsCDouble.eq(a, b) return double(a) == double(b) end
+function HighsCDouble.eq(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a == b
+end
 
-function HighsCDouble.ne(a, b) return double(a) ~= double(b) end
+function HighsCDouble.ne(a, b)
+    if type(a) ~= "number" then a = a.hi + a.lo end
+    if type(b) ~= "number" then b = b.hi + b.lo end
+    return a ~= b
+end
 
 HighsCDouble.__lt = HighsCDouble.lt
 HighsCDouble.__le = HighsCDouble.le
 HighsCDouble.__eq = HighsCDouble.eq
 
 function HighsCDouble:renormalize()
-    self.hi, self.lo = two_sum(self.hi, self.lo)
+    -- self.hi, self.lo = two_sum(self.hi, self.lo)
+    local a, b = self.hi, self.lo
+    local x = a + b
+    local z = x - a
+    self.hi, self.lo = x, (a - (x - z)) + (b - z)
 end
 
 function HighsCDouble.abs(v)
-    if double(v) < 0 then return new(-v.hi, -v.lo) end
-    return new(v.hi, v.lo)
+    local hi, lo = v.hi, v.lo
+    if hi + lo < 0 then return setmetatable({ hi = -hi, lo = -lo }, HighsCDouble) end
+    return setmetatable({ hi = hi, lo = lo }, HighsCDouble)
 end
 
 function HighsCDouble.sqrt(v)
     local c = math_sqrt(v.hi + v.lo)
 
     -- guard against division by zero
-    if c == 0.0 then return new(0.0) end
+    if c == 0.0 then return setmetatable({ hi = 0.0, lo = 0.0 }, HighsCDouble) end
 
     -- calculate precise square root by newton step
-    local res = new(v.hi, v.lo):div(c)
+    local res = div(setmetatable({ hi = v.hi, lo = v.lo }, HighsCDouble), c)
     res:add(c)
     -- multiplication by 0.5 is exact
     res.hi = res.hi * 0.5
@@ -272,42 +455,65 @@ end
 function HighsCDouble.floor(x)
     -- Treat |x| < 1 as special case, as per (for example)
     -- https://github.com/shibatch/tlfloat: see #2041
-    local dx = x.hi + x.lo
+    local xhi, xlo = x.hi, x.lo
+    local dx = xhi + xlo
     if (dx < 0 and -dx or dx) < 1 then
-        if dx == 0 or dx > 0 then return new(0.0) end
-        return new(-1.0)
+        if dx == 0 or dx > 0 then return setmetatable({ hi = 0.0, lo = 0.0 }, HighsCDouble) end
+        return setmetatable({ hi = -1.0, lo = 0.0 }, HighsCDouble)
     end
     local floor_x = math_floor(dx)
 
-    local hi, lo = two_sum(floor_x, math_floor(double(minus(x, floor_x))))
-    return new(hi, lo)
+    -- f = math_floor(double(minus(x, floor_x))): two_sum(x.hi, -floor_x), then hi + (lo + x.lo)
+    local b = -floor_x
+    local s = xhi + b
+    local z = s - xhi
+    local f = math_floor(s + (((xhi - (s - z)) + (b - z)) + xlo))
+    -- hi, lo = two_sum(floor_x, f)
+    s = floor_x + f
+    z = s - floor_x
+    return setmetatable({ hi = s, lo = (floor_x - (s - z)) + (f - z) }, HighsCDouble)
 end
 
 function HighsCDouble.ceil(x)
     -- Treat |x| < 1 as special case, as per (for example)
     -- https://github.com/shibatch/tlfloat: see #2041
-    local dx = x.hi + x.lo
+    local xhi, xlo = x.hi, x.lo
+    local dx = xhi + xlo
     if (dx < 0 and -dx or dx) < 1 then
-        if dx == 0 or dx < 0 then return new(0.0) end
-        return new(1.0)
+        if dx == 0 or dx < 0 then return setmetatable({ hi = 0.0, lo = 0.0 }, HighsCDouble) end
+        return setmetatable({ hi = 1.0, lo = 0.0 }, HighsCDouble)
     end
     local ceil_x = math_ceil(dx)
 
-    local hi, lo = two_sum(ceil_x, math_ceil(double(minus(x, ceil_x))))
-    return new(hi, lo)
+    -- f = math_ceil(double(minus(x, ceil_x))); hi, lo = two_sum(ceil_x, f)
+    local b = -ceil_x
+    local s = xhi + b
+    local z = s - xhi
+    local f = math_ceil(s + (((xhi - (s - z)) + (b - z)) + xlo))
+    s = ceil_x + f
+    z = s - ceil_x
+    return setmetatable({ hi = s, lo = (ceil_x - (s - z)) + (f - z) }, HighsCDouble)
 end
 
 function HighsCDouble.round(x) return HighsCDouble.floor(plus(x, 0.5)) end
 
-function HighsCDouble.ldexp(v, exp) return new(math_ldexp(v.hi, exp), math_ldexp(v.lo, exp)) end
+function HighsCDouble.ldexp(v, exp)
+    return setmetatable({ hi = math_ldexp(v.hi, exp), lo = math_ldexp(v.lo, exp) }, HighsCDouble)
+end
 
 -- min and max return one of their arguments (a reference in C++), not a copy
 function HighsCDouble.min(a, b)
-    if double(a) < double(b) then return a end
+    local da, db = a, b
+    if type(da) ~= "number" then da = da.hi + da.lo end
+    if type(db) ~= "number" then db = db.hi + db.lo end
+    if da < db then return a end
     return b
 end
 
 function HighsCDouble.max(a, b)
-    if double(a) > double(b) then return a end
+    local da, db = a, b
+    if type(da) ~= "number" then da = da.hi + da.lo end
+    if type(db) ~= "number" then db = db.hi + db.lo end
+    if da > db then return a end
     return b
 end

@@ -52,6 +52,8 @@ local HighsHashHelpers = H.HighsHashHelpers
 local HighsCDouble = H.HighsCDouble
 local pairMinusNum, pairMinus, pairDivNum, pairAddNum, pairSubNum = HighsCDouble.pairMinusNum, HighsCDouble.pairMinus,
     HighsCDouble.pairDivNum, HighsCDouble.pairAddNum, HighsCDouble.pairSubNum
+local pairNumMinus, pairTimesNum, pairAdd, pairPlus, pairPlusNum = HighsCDouble.pairNumMinus,
+    HighsCDouble.pairTimesNum, HighsCDouble.pairAdd, HighsCDouble.pairPlus, HighsCDouble.pairPlusNum
 local HighsRandom = H.HighsRandom
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
@@ -1754,34 +1756,58 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
 
     local feastol = mipsolver.mipdata_.feastol
 
-    local minact = HighsCDouble.new(0.0)
+    -- The HighsCDouble minact and the temporaries made from it are held as
+    -- pairs hi, lo (HighsCDouble.pair*, the operators' own operations; rhs
+    -- is a double): minact = (mhi, mlo)
+    local mhi, mlo = 0.0, 0.0
     local nbin = 0
     for i = 0, len - 1 do
         if globaldom:isBinary(inds[i]) then nbin = nbin + 1 end
 
         if vals[i] > 0 then
             if globaldom.col_lower_[inds[i]] == -kHighsInf then return end
-            minact:add(vals[i] * HighsCDouble.new(globaldom.col_lower_[inds[i]]))
+            -- minact:add(vals[i] * HighsCDouble.new(col_lower_)): times, then add
+            local phi, plo = pairTimesNum(globaldom.col_lower_[inds[i]], 0.0, vals[i])
+            mhi, mlo = pairAdd(mhi, mlo, phi, plo)
         else
             if globaldom.col_upper_[inds[i]] == kHighsInf then return end
-            minact:add(vals[i] * HighsCDouble.new(globaldom.col_upper_[inds[i]]))
+            local phi, plo = pairTimesNum(globaldom.col_upper_[inds[i]], 0.0, vals[i])
+            mhi, mlo = pairAdd(mhi, mlo, phi, plo)
         end
     end
 
-    if (rhs - minact):lt(0.0) then minact = HighsCDouble.new(rhs) end
+    -- (rhs - minact):lt(0.0)
+    do
+        local h, l = pairNumMinus(rhs, mhi, mlo)
+        if h + l < 0.0 then mhi, mlo = rhs, 0.0 end -- minact = HighsCDouble.new(rhs)
+    end
+    -- rhs - minact, the same value at every use below (minact does not change
+    -- after this point): made once
+    local shi, slo = pairNumMinus(rhs, mhi, mlo)
 
     local HighsBoundType = H.HighsBoundType
+    -- Reason::unspecified(), one table for the calls below: a Reason is
+    -- never changed after it is made, so the domain change stack holds the
+    -- same values whether its entries share it or not
+    local unspecified = H.HighsDomain.Reason.unspecified()
     for i = 0, len - 1 do
         if not mipsolver:isColContinuous(inds[i]) then
-            local impliedBound = (rhs - minact) / vals[i]
+            -- impliedBound = (rhs - minact) / vals[i]
+            local ibhi, iblo = pairDivNum(shi, slo, vals[i])
             local boundTol = H.stdmax(globaldom:feastol(), globaldom:epsilon() / math_abs(vals[i]))
             if vals[i] > 0 then
-                local boundVal = math_floor((impliedBound + globaldom.col_lower_[inds[i]] + boundTol):double())
-                globaldom:changeBound(HighsBoundType.kUpper, inds[i], boundVal, H.HighsDomain.Reason.unspecified())
+                -- (impliedBound + col_lower_ + boundTol):double()
+                local h, l = pairPlusNum(ibhi, iblo, globaldom.col_lower_[inds[i]])
+                h, l = pairPlusNum(h, l, boundTol)
+                local boundVal = math_floor(h + l)
+                globaldom:changeBound(HighsBoundType.kUpper, inds[i], boundVal, unspecified)
                 if globaldom:infeasible() then return end
             else
-                local boundVal = math_ceil((impliedBound + globaldom.col_upper_[inds[i]] - boundTol):double())
-                globaldom:changeBound(HighsBoundType.kLower, inds[i], boundVal, H.HighsDomain.Reason.unspecified())
+                -- (impliedBound + col_upper_ - boundTol):double()
+                local h, l = pairPlusNum(ibhi, iblo, globaldom.col_upper_[inds[i]])
+                h, l = pairMinusNum(h, l, boundTol)
+                local boundVal = math_ceil(h + l)
+                globaldom:changeBound(HighsBoundType.kLower, inds[i], boundVal, unspecified)
                 if globaldom:infeasible() then return end
             end
         end
@@ -1804,13 +1830,18 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
         for i = 0, nbin - 1 do
             H.tick() -- (the port's yield point)
             local bincol = inds[perm[i]]
-            local impliedActivity = rhs - minact - math_abs(vals[perm[i]])
+            -- impliedActivity = rhs - minact - math_abs(vals[perm[i]])
+            local iahi, ialo = pairMinusNum(shi, slo, math_abs(vals[perm[i]]))
             for j = nbin, len - 1 do
                 local col = inds[perm[j]]
                 if not globaldom:isFixed(col) then
                     if vals[perm[j]] > 0 then
-                        local implcolub = ((impliedActivity + vals[perm[j]] *
-                            HighsCDouble.new(globaldom.col_lower_[col])) / vals[perm[j]]):double()
+                        -- ((impliedActivity + vals[perm[j]] * HighsCDouble.new(col_lower_[col]))
+                        -- / vals[perm[j]]):double()
+                        local phi, plo = pairTimesNum(globaldom.col_lower_[col], 0.0, vals[perm[j]])
+                        phi, plo = pairPlus(iahi, ialo, phi, plo)
+                        phi, plo = pairDivNum(phi, plo, vals[perm[j]])
+                        local implcolub = phi + plo
                         if mipsolver:isColIntegral(col) then
                             implcolub = math_floor(implcolub + mipsolver.mipdata_.feastol)
                         end
@@ -1835,8 +1866,12 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
                             if not skip then implics:addVUB(col, bincol, coef, constant) end
                         end
                     else
-                        local implcollb = ((impliedActivity + vals[perm[j]] *
-                            HighsCDouble.new(globaldom.col_upper_[col])) / vals[perm[j]]):double()
+                        -- ((impliedActivity + vals[perm[j]] * HighsCDouble.new(col_upper_[col]))
+                        -- / vals[perm[j]]):double()
+                        local phi, plo = pairTimesNum(globaldom.col_upper_[col], 0.0, vals[perm[j]])
+                        phi, plo = pairPlus(iahi, ialo, phi, plo)
+                        phi, plo = pairDivNum(phi, plo, vals[perm[j]])
+                        local implcollb = phi + plo
                         if mipsolver:isColIntegral(col) then
                             implcollb = math_ceil(implcollb - mipsolver.mipdata_.feastol)
                         end
@@ -1877,7 +1912,11 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
         return a1 > a2 or (a1 == a2 and p1 > p2)
     end)
     -- check if any cliques exists
-    if math_abs(vals[perm[0]]) + math_abs(vals[perm[1]]) <= (rhs - minact + feastol):double() then return end
+    -- ((rhs - minact + feastol):double(), on the pair)
+    do
+        local h, l = pairPlusNum(shi, slo, feastol)
+        if math_abs(vals[perm[0]]) + math_abs(vals[perm[1]]) <= h + l then return end
+    end
 
     local maxNewEntries = math_min(mipsolver.mipdata_.numCliqueEntriesAfterPresolve + 100000 +
         4 * globaldom:numModelNonzeros(), self.numEntries + 10 * nbin)
@@ -1885,7 +1924,10 @@ function HighsCliqueTable:extractCliquesFromCut(mipsolver, inds, vals, len, rhs)
     local k = nbin - 1
     while k ~= 0 and self.numEntries < maxNewEntries do
         H.tick() -- (the port's yield point)
-        local mincliqueval = (rhs - minact - math_abs(vals[perm[k]]) + feastol):double()
+        -- (rhs - minact - math_abs(vals[perm[k]]) + feastol):double(), on pairs
+        local mhk, mlk = pairMinusNum(shi, slo, math_abs(vals[perm[k]]))
+        mhk, mlk = pairPlusNum(mhk, mlk, feastol)
+        local mincliqueval = mhk + mlk
         local cliqueend = partitionPoint(perm, 0, k, function(p) return math_abs(vals[p]) > mincliqueval end)
 
         -- no clique for this variable

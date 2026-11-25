@@ -31,6 +31,7 @@ local H = LibILP.highs
 local bit = bit
 local bxor, band, bor = bit.bxor, bit.band, bit.bor
 local floor = math.floor
+local vecNew = H.vecNew
 local type, setmetatable, getmetatable, pairs = type, setmetatable, getmetatable, pairs
 
 local TWO16 = 65536
@@ -758,8 +759,10 @@ local function makeEmptyTable(self, capacity)
     self.numElements = 0
 
     -- metadata is zero where a slot is free, entries[i] is nil there
-    local metadata = {}
-    for i = 0, capacity - 1 do metadata[i] = 0 end
+    -- (made by vecNew, which sizes the table once, and without its n: the
+    -- same entries as a loop setting metadata[i] = 0 for i = 0 .. capacity - 1)
+    local metadata = vecNew(capacity, 0)
+    metadata.n = nil
     self.metadata = metadata
     self.entries = {}
 end

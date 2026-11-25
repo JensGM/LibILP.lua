@@ -24,15 +24,59 @@
 -- A vector of booleans or of strings works the same way; pass the fill value.
 local H = LibILP.highs
 
+local select, unpack = select, unpack
+
+-- For speed in Lua, H.vec, H.vecNew and H.vecCopy make the table with one
+-- constructor whose last item is a call of select or unpack: Lua then sizes
+-- the array part (entries 1 ..) once, for exactly that many entries, where
+-- filling a new table one entry at a time reallocates it at every power of
+-- two. Entry 0 and n are given in the constructor too. The vector has the
+-- same entries as one filled by a loop; only the table's internal layout
+-- (array part against hash part) differs, which nothing in the port sees
+-- (no code depends on the order of pairs over a vector).
+--
+-- unpack returns at most UNPACK_MAX values here: Lua 5.1 refuses more than
+-- LUAI_MAXCSTACK (8000) results from a C function ("too many results to
+-- unpack"); a longer vector gets its first UNPACK_MAX + 1 entries that way
+-- and the rest from a loop.
+local UNPACK_MAX = 4000
+
+-- vecNew's common fill values (0 is +0), each with a table t[1 .. top] of
+-- that value to unpack from, grown as needed up to UNPACK_MAX. Any other
+-- fill is filled by the loop. A NaN and -0 never reach the lookup: a table
+-- key -0 is the key 0, and the game's Lua compares a NaN equal to every
+-- number.
+local fillTables, fillTop = {}, {}
+local commonFills = { 0, -1, 1, false, true, math.huge, -math.huge }
+for k = 1, 7 do
+    fillTables[commonFills[k]] = {}
+    fillTop[commonFills[k]] = 0
+end
+
 function H.vec(...)
     local count = select("#", ...)
-    local v = { n = count }
-    for index = 1, count do v[index - 1] = (select(index, ...)) end
-    return v
+    if count == 0 then return { n = 0 } end
+    return { [0] = (...), n = count, select(2, ...) }
 end
 
 function H.vecNew(n, fill)
     if fill == nil then fill = 0 end
+    -- (the NaN test is H.isnan's, made before any other comparison)
+    if n > 2 and not (fill ~= fill or (fill == 0 and fill == 1)) and not (fill == 0 and 1 / fill < 0) then
+        local t = fillTables[fill]
+        if t ~= nil then
+            local m = n - 1
+            if m > UNPACK_MAX then m = UNPACK_MAX end
+            local top = fillTop[fill]
+            if top < m then
+                for index = top + 1, m do t[index] = fill end
+                fillTop[fill] = m
+            end
+            local v = { [0] = fill, n = n, unpack(t, 1, m) }
+            for index = m + 1, n - 1 do v[index] = fill end
+            return v
+        end
+    end
     local v = { n = n }
     for index = 0, n - 1 do v[index] = fill end
     return v
@@ -77,9 +121,19 @@ function H.vecClear(v)
     return v
 end
 
+-- (unpack reads the entries raw, where v[index] would consult a metatable
+-- for an entry that is nil: no vector has a metatable that gives entries)
 function H.vecCopy(v)
-    local copy = { n = v.n }
-    for index = 0, v.n - 1 do copy[index] = v[index] end
+    local n = v.n
+    if n > 2 then
+        local m = n - 1
+        if m > UNPACK_MAX then m = UNPACK_MAX end
+        local copy = { [0] = v[0], n = n, unpack(v, 1, m) }
+        for index = m + 1, n - 1 do copy[index] = v[index] end
+        return copy
+    end
+    local copy = { n = n }
+    for index = 0, n - 1 do copy[index] = v[index] end
     return copy
 end
 

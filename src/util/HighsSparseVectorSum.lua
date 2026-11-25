@@ -13,8 +13,9 @@
 local H = LibILP.highs
 
 local HighsCDouble = H.HighsCDouble
+local pairAdd, pairAddNum = HighsCDouble.pairAdd, HighsCDouble.pairAddNum
 local vec, vecClear, vecResize = H.vec, H.vecClear, H.vecResize
-local setmetatable, type = setmetatable, type
+local setmetatable, type, rawequal = setmetatable, type, rawequal
 
 -- (std::numeric_limits<double>::min)()
 local kDoubleMin = 2.2250738585072014e-308
@@ -41,7 +42,15 @@ end
 function HighsSparseVectorSum:add(index, value)
     local entry = self.values[index]
     if entry.hi + entry.lo ~= 0.0 then
-        entry:add(value)
+        -- entry:add(value), written out on the entry's fields (the method itself
+        -- where value is the entry: x:add(x) reads x.lo after changing it)
+        if type(value) == "number" then
+            entry.hi, entry.lo = pairAddNum(entry.hi, entry.lo, value)
+        elseif not rawequal(value, entry) then -- (identity: == on two HighsCDouble compares values)
+            entry.hi, entry.lo = pairAdd(entry.hi, entry.lo, value.hi, value.lo)
+        else
+            entry:add(value)
+        end
     else
         entry:set(value)
         local nonzeroinds = self.nonzeroinds

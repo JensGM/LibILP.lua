@@ -3159,30 +3159,40 @@ function HighsDomain:computeRowActivities()
     end
 end
 
-function HighsDomain:doChangeBound(boundchg)
+-- doChangeBound on the domain change's three fields (backtrack calls it
+-- without making a HighsDomainChange for it; isChangedCol(column) is read
+-- as its body, changedcolsflags_[column])
+local function doChangeBoundFields(self, boundtype, column, boundval)
     local oldbound
-    local column = boundchg.column
 
-    if boundchg.boundtype == kLower then
-        oldbound = self.col_lower_[column]
-        self.col_lower_[column] = boundchg.boundval
-        if oldbound ~= boundchg.boundval then
-            if not self.infeasible_ then self:updateActivityLbChange(column, oldbound, boundchg.boundval) end
+    if boundtype == kLower then
+        local col_lower_ = self.col_lower_
+        oldbound = col_lower_[column]
+        col_lower_[column] = boundval
+        if oldbound ~= boundval then
+            if not self.infeasible_ then self:updateActivityLbChange(column, oldbound, boundval) end
 
-            if not self:isChangedCol(column) then
-                self.changedcolsflags_[column] = true
-                vecPush(self.changedcols_, column)
+            local changedcolsflags_ = self.changedcolsflags_
+            if not changedcolsflags_[column] then
+                changedcolsflags_[column] = true
+                local changedcols_ = self.changedcols_
+                changedcols_[changedcols_.n] = column -- vecPush(self.changedcols_, column)
+                changedcols_.n = changedcols_.n + 1
             end
         end
     else
-        oldbound = self.col_upper_[column]
-        self.col_upper_[column] = boundchg.boundval
-        if oldbound ~= boundchg.boundval then
-            if not self.infeasible_ then self:updateActivityUbChange(column, oldbound, boundchg.boundval) end
+        local col_upper_ = self.col_upper_
+        oldbound = col_upper_[column]
+        col_upper_[column] = boundval
+        if oldbound ~= boundval then
+            if not self.infeasible_ then self:updateActivityUbChange(column, oldbound, boundval) end
 
-            if not self:isChangedCol(column) then
-                self.changedcolsflags_[column] = true
-                vecPush(self.changedcols_, column)
+            local changedcolsflags_ = self.changedcolsflags_
+            if not changedcolsflags_[column] then
+                changedcolsflags_[column] = true
+                local changedcols_ = self.changedcols_
+                changedcols_[changedcols_.n] = column -- vecPush(self.changedcols_, column)
+                changedcols_.n = changedcols_.n + 1
             end
         end
     end
@@ -3190,18 +3200,26 @@ function HighsDomain:doChangeBound(boundchg)
     return oldbound
 end
 
+function HighsDomain:doChangeBound(boundchg)
+    return doChangeBoundFields(self, boundchg.boundtype, boundchg.column, boundchg.boundval)
+end
+
+-- changeBound's body, on a domain change that is already its own (the copy
+-- C++ takes by value): propagate hands over the ones propagateRowUpper/Lower
+-- made, which nothing reads again, without copying them
+local changeBoundOwned
+
 -- void changeBound(HighsDomainChange boundchg, Reason reason = Reason::branching()), and
 -- void changeBound(HighsBoundType boundtype, HighsInt col, double boundval, Reason reason = Reason::branching())
 function HighsDomain:changeBound(a, b, c, d)
-    local boundchg, reason
     if type(a) == "table" then
         -- the domain change is taken by value
-        boundchg = a:copy()
-        reason = b or Reason.branching()
-    else
-        boundchg = newDomchg(c, b, a)
-        reason = d or Reason.branching()
+        return changeBoundOwned(self, a:copy(), b or Reason.branching())
     end
+    return changeBoundOwned(self, newDomchg(c, b, a), d or Reason.branching())
+end
+
+changeBoundOwned = function(self, boundchg, reason)
     local mipsolver = self.mipsolver
     local column = boundchg.column
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
@@ -3255,19 +3273,30 @@ function HighsDomain:changeBound(a, b, c, d)
 
     mipsolver.mipdata_.debugSolution:boundChangeAdded(self, boundchg, reason.type == kBranching)
 
-    if reason.type == kBranching then vecPush(self.branchPos_, self.domchgstack_.n) end
+    local domchgstack_ = self.domchgstack_
+    if reason.type == kBranching then vecPush(self.branchPos_, domchgstack_.n) end
 
-    local binary = self:isBinary(column)
+    -- self:isBinary(column), written out
+    local binary = mipsolver:isColIntegral(column) and col_lower_[column] == 0.0 and col_upper_[column] == 1.0
 
-    local oldbound = self:doChangeBound(boundchg)
+    local oldbound = doChangeBoundFields(self, boundchg.boundtype, column, boundchg.boundval)
 
-    vecPush(self.prevboundval_, { first = oldbound, second = prevPos })
-    vecPush(self.domchgstack_, boundchg)
-    vecPush(self.domchgreason_, reason)
+    -- the three vecPush written out
+    local prevboundval_, domchgreason_ = self.prevboundval_, self.domchgreason_
+    local n = prevboundval_.n
+    prevboundval_[n] = { first = oldbound, second = prevPos }
+    prevboundval_.n = n + 1
+    n = domchgstack_.n
+    domchgstack_[n] = boundchg
+    domchgstack_.n = n + 1
+    n = domchgreason_.n
+    domchgreason_[n] = reason
+    domchgreason_.n = n + 1
 
-    if binary and not self.infeasible_ and self:isFixed(column) then
+    -- self:isFixed(column), written out
+    if binary and not self.infeasible_ and col_lower_[column] == col_upper_[column] then
         -- the bool col_lower_ > 0.5 is converted to the HighsInt val of the callee
-        local val = self.col_lower_[column] > 0.5 and 1 or 0
+        local val = col_lower_[column] > 0.5 and 1 or 0
         mipsolver.mipdata_.cliquetable:addImplications(self, column, val)
         if not self.infeasible_ then
             mipsolver.mipdata_.implications:applyImplications(self, column, val)
@@ -3409,18 +3438,20 @@ function HighsDomain:backtrackToGlobal()
     while k >= 0 do
         local prevbound = prevboundval_[k].first
         local prevpos = prevboundval_[k].second
+        local domchg = domchgstack_[k]
 
-        self.mipsolver.mipdata_.debugSolution:boundChangeRemoved(self, domchgstack_[k])
+        self.mipsolver.mipdata_.debugSolution:boundChangeRemoved(self, domchg)
 
-        if domchgstack_[k].boundtype == kLower then
-            self.colLowerPos_[domchgstack_[k].column] = prevpos
+        if domchg.boundtype == kLower then
+            self.colLowerPos_[domchg.column] = prevpos
         else
-            self.colUpperPos_[domchgstack_[k].column] = prevpos
+            self.colUpperPos_[domchg.column] = prevpos
         end
 
-        if prevbound ~= domchgstack_[k].boundval then
+        if prevbound ~= domchg.boundval then
             -- change back to global bound
-            self:doChangeBound(newDomchg(prevbound, domchgstack_[k].column, domchgstack_[k].boundtype))
+            -- (self:doChangeBound(HighsDomainChange{prevbound, column, boundtype}) on the fields)
+            doChangeBoundFields(self, domchg.boundtype, domchg.column, prevbound)
         end
 
         if self.infeasible_ and self.infeasible_pos == k then
@@ -3437,8 +3468,18 @@ function HighsDomain:backtrackToGlobal()
         self.infeasible_ = false
     end
 
-    local numreason = self.domchgreason_.n
-    for i = k + 1, numreason - 1 do self:markPropagateCut(self.domchgreason_[i]) end
+    local domchgreason_ = self.domchgreason_
+    local numreason = domchgreason_.n
+    for i = k + 1, numreason - 1 do
+        -- (markPropagateCut returns at once for the reasons of these types, so
+        -- it is called for the others only)
+        local reason = domchgreason_[i]
+        local t = reason.type
+        if not (t == kUnknown or t == kCliqueTable or t == kBranching or t == kModelRowLower or t == kModelRowUpper or
+                t == kConflictingBounds or t == kObjective) then
+            self:markPropagateCut(reason)
+        end
+    end
 
     vecClear(self.domchgstack_)
     vecClear(self.prevboundval_)
@@ -3459,17 +3500,19 @@ function HighsDomain:backtrack()
     while k >= 0 do
         local prevbound = prevboundval_[k].first
         local prevpos = prevboundval_[k].second
+        local domchg = domchgstack_[k]
 
-        self.mipsolver.mipdata_.debugSolution:boundChangeRemoved(self, domchgstack_[k])
+        self.mipsolver.mipdata_.debugSolution:boundChangeRemoved(self, domchg)
 
-        if domchgstack_[k].boundtype == kLower then
-            self.colLowerPos_[domchgstack_[k].column] = prevpos
+        if domchg.boundtype == kLower then
+            self.colLowerPos_[domchg.column] = prevpos
         else
-            self.colUpperPos_[domchgstack_[k].column] = prevpos
+            self.colUpperPos_[domchg.column] = prevpos
         end
 
         -- change back to global bound
-        self:doChangeBound(newDomchg(prevbound, domchgstack_[k].column, domchgstack_[k].boundtype))
+        -- (self:doChangeBound(HighsDomainChange{prevbound, column, boundtype}) on the fields)
+        doChangeBoundFields(self, domchg.boundtype, domchg.column, prevbound)
 
         if self.infeasible_ and self.infeasible_pos == k then
             self.infeasible_ = false
@@ -3490,8 +3533,18 @@ function HighsDomain:backtrack()
         self.infeasible_ = false
     end
 
-    local numreason = self.domchgreason_.n
-    for i = k + 1, numreason - 1 do self:markPropagateCut(self.domchgreason_[i]) end
+    local domchgreason_ = self.domchgreason_
+    local numreason = domchgreason_.n
+    for i = k + 1, numreason - 1 do
+        -- (markPropagateCut returns at once for the reasons of these types, so
+        -- it is called for the others only)
+        local reason = domchgreason_[i]
+        local t = reason.type
+        if not (t == kUnknown or t == kCliqueTable or t == kBranching or t == kModelRowLower or t == kModelRowUpper or
+                t == kConflictingBounds or t == kObjective) then
+            self:markPropagateCut(reason)
+        end
+    end
 
     if k < 0 then
         vecClear(self.domchgstack_)
@@ -3627,7 +3680,9 @@ function HighsDomain:propagate()
                         local j = start
                         while j ~= end_ and not self.infeasible_ do
                             if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
-                            self:changeBound(changedbounds[j], Reason.modelRowUpper(i))
+                            -- self:changeBound(changedbounds[j], ...): the change is not read again here,
+                            -- so it is handed over instead of copied
+                            changeBoundOwned(self, changedbounds[j], Reason.modelRowUpper(i))
                             j = j + 1
                         end
 
@@ -3639,7 +3694,7 @@ function HighsDomain:propagate()
                         local j = start
                         while j ~= end_ and not self.infeasible_ do
                             if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
-                            self:changeBound(changedbounds[j], Reason.modelRowLower(i))
+                            changeBoundOwned(self, changedbounds[j], Reason.modelRowLower(i)) -- (as above)
                             j = j + 1
                         end
 
@@ -3696,7 +3751,7 @@ function HighsDomain:propagate()
                             local j = start
                             while j ~= end_ and not self.infeasible_ do
                                 if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
-                                self:changeBound(changedbounds[j], Reason.cut(cutpool, i))
+                                changeBoundOwned(self, changedbounds[j], Reason.cut(cutpool, i)) -- (as above)
                                 j = j + 1
                             end
                         end

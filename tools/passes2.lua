@@ -106,6 +106,7 @@ P2.METAMETHODS = {
     "src/presolve/HPresolve.lua: return setmetatable({}, { __index = function() H.notPorted(name) end })",
     "src/presolve/HighsSymmetry.lua: __call = function(self, i, j) return self.matrix[i + j * self.numRows] end,",
     "src/qpsolver/qpvector.lua: function QpVector.__add(self, other)",
+    "src/simplex/HEkk.lua: local scratchByEkk = setmetatable({}, { __mode = \"k\" })",
     "src/qpsolver/qpvector.lua: function QpVector.__mul(self, other)",
     "src/qpsolver/qpvector.lua: function QpVector.__sub(self, other)",
     "src/qpsolver/qpvector.lua: function QpVector.__unm(self)",

@@ -51,6 +51,75 @@ function HVector.new()
     }, HVector)
 end
 
+-- (port, not in HiGHS) Reusing an HVector where the C++ makes a new one.
+--
+-- A new HVector grows its six tables from empty when it is set up: about 8 x size + 6400
+-- entries, with the rehashes of every doubling. v:renew() puts a vector back into the state of
+-- HVector.new(), keeping its tables: every key but the twelve fields of new() is removed, the
+-- scalars get new()'s values, and each table's length n becomes 0. The entries a table still
+-- holds past n are recorded (in renewLength, keyed weakly by the table, so nothing is stored on
+-- the vector) and the next setup() removes those it does not write itself. setup() from n = 0
+-- writes entries 0 .. L - 1 of every table with the values it gives a new vector (vecResize
+-- fills from n, vecAssign fills all), so after renew() and setup(size) the vector holds what
+-- HVector.new() and setup(size) give, key for key. That holds as long as nothing writes a table
+-- past its n, which nothing in the port does; tests/bench/tuning-factor.md says how it was
+-- checked.
+--
+-- The vector must have no other owner: renew() changes the tables that anything holding them
+-- sees. HVector.fromPool(pool) takes a vector from a plain list (renewed) or makes a new one;
+-- HVector.toPool(pool, v) gives one back once its owner is done with it.
+local renewLength = setmetatable({}, { __mode = "k" })
+local vectorFields = { "index", "array", "cwork", "iwork", "packIndex", "packValue" }
+local newFields = {
+    size = true, count = true, index = true, array = true, synthetic_tick = true, cwork = true, iwork = true,
+    next = true, packFlag = true, packCount = true, packIndex = true, packValue = true,
+}
+
+function HVector:renew()
+    -- keys a new vector does not have (Lua allows clearing a field during the traversal)
+    for key in pairs(self) do
+        if not newFields[key] then self[key] = nil end
+    end
+    for f = 1, 6 do
+        local t = self[vectorFields[f]]
+        local n = t.n
+        local recorded = renewLength[t]
+        if recorded == nil or recorded < n then renewLength[t] = n end
+        t.n = 0
+    end
+    self.size = 0
+    self.count = 0
+    self.synthetic_tick = 0
+    self.next = nil
+    self.packFlag = false
+    self.packCount = 0
+end
+
+function HVector.fromPool(pool)
+    local n = #pool
+    if n == 0 then return HVector.new() end
+    local v = pool[n]
+    pool[n] = nil
+    v:renew()
+    return v
+end
+
+function HVector.toPool(pool, v)
+    pool[#pool + 1] = v
+end
+
+-- HVector.poolFor(owner): a pool kept for owner (an HEkk, say), weakly, so nothing is stored on
+-- the owner and the pool goes when the owner goes.
+local poolByOwner = setmetatable({}, { __mode = "k" })
+function HVector.poolFor(owner)
+    local pool = poolByOwner[owner]
+    if pool == nil then
+        pool = {}
+        poolByOwner[owner] = pool
+    end
+    return pool
+end
+
 -- Initialise an HVector instance
 function HVector:setup(size_)
     H.tick() -- (the port's yield point)
@@ -72,6 +141,18 @@ function HVector:setup(size_)
     self.packFlag = false
     self.synthetic_tick = 0
     self.next = nil
+
+    -- (port) after renew(): remove what the tables held past what setup() wrote
+    if renewLength[self.array] ~= nil then
+        for f = 1, 6 do
+            local t = self[vectorFields[f]]
+            local recorded = renewLength[t]
+            if recorded ~= nil then
+                for i = t.n, recorded - 1 do t[i] = nil end
+                renewLength[t] = nil
+            end
+        end
+    end
 end
 
 -- Clear an HVector instance

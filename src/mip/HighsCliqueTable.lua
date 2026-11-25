@@ -389,6 +389,19 @@ local function sortedEdge(v1, v2)
     return { first = v1, second = v2 }
 end
 
+-- sortedEdge(v1, v2) for a lookup only (sizeTwoCliques:find hashes and
+-- compares the key and keeps nothing of it): one edge table, filled anew
+-- for each lookup
+local lookupEdge = { first = false, second = false }
+local function findEdge(v1, v2)
+    if v1.col > v2.col then
+        lookupEdge.first, lookupEdge.second = v2, v1
+    else
+        lookupEdge.first, lookupEdge.second = v1, v2
+    end
+    return lookupEdge
+end
+
 --------------------------------------------------------------------------
 -- construction
 --------------------------------------------------------------------------
@@ -569,10 +582,10 @@ function HighsCliqueTable:findCommonCliqueId(numQueries, v1, v2)
         return id
     end
     numQueries = numQueries + 1
-    local i1, i2 = v1:index(), v2:index()
+    local i1, i2 = 2 * v1.col + v1.val, 2 * v2.col + v2.val -- v1:index(), v2:index()
     local sizeTwo = self.invertedHashListSizeTwo
     if not sizeTwo[i1]:empty() and not sizeTwo[i2]:empty() then
-        local sizeTwoCliqueId = self.sizeTwoCliques:find(sortedEdge(v1, v2))
+        local sizeTwoCliqueId = self.sizeTwoCliques:find(findEdge(v1, v2))
         if sizeTwoCliqueId ~= nil then return sizeTwoCliqueId.value_, numQueries end
     end
 
@@ -1044,10 +1057,33 @@ function HighsCliqueTable:queryNeighbourhood(neighbourhoodInds, numQueries, v, q
 
     -- with allowParallel and enough entries HiGHS runs this loop as parallel
     -- tasks and sorts the indices afterwards: on one thread it is this loop
+    -- self:haveCommonClique(numQueries, v, q[qOffset + i]) and the
+    -- findCommonCliqueId it calls, written out; what depends on v alone
+    -- (its index, whether its size-two list is empty, its hash tree) is
+    -- read once, as nothing in the loop changes the clique table
+    local vcol = v.col
+    local i1 = 2 * vcol + v.val -- v:index()
+    local sizeTwo = self.invertedHashListSizeTwo
+    local sizeTwo1Empty = sizeTwo[i1]:empty()
+    local invertedHashList = self.invertedHashList
+    local h1 = invertedHashList[i1]
+    local sizeTwoCliques = self.sizeTwoCliques
     for i = 0, N - 1 do
-        local found
-        found, numQueries = self:haveCommonClique(numQueries, v, q[qOffset + i])
-        if found then vecPush(neighbourhoodInds, i) end
+        local w = q[qOffset + i]
+        if vcol ~= w.col then -- (the same column: haveCommonClique is false, no query)
+            numQueries = numQueries + 1
+            local i2 = 2 * w.col + w.val -- w:index()
+            local found, decided = false, false
+            if not sizeTwo1Empty and not sizeTwo[i2]:empty() then
+                local sizeTwoCliqueId = sizeTwoCliques:find(findEdge(v, w))
+                if sizeTwoCliqueId ~= nil then found, decided = sizeTwoCliqueId.value_ ~= -1, true end
+            end
+            if not decided then
+                local commonClique = h1:find_common(invertedHashList[i2])
+                if commonClique then found = commonClique.key_ ~= -1 end
+            end
+            if found then vecPush(neighbourhoodInds, i) end
+        end
     end
     return numQueries
 end

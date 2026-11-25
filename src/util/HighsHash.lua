@@ -251,12 +251,65 @@ local function multiply_modM61(a_hi, a_lo, b_hi, b_lo)
     local alo = a_lo
     local blo = b_lo
 
+    -- The helpers' bodies are written out below, each with its operations
+    -- in its order: mul32, add64, shr64(., 29), shl64(., 3), lt64, sub64.
+    -- The 16-bit halves of the four operands, which every mul32 computes
+    -- the same way, are computed once.
+    local ahi0 = ahi % TWO16
+    local ahi1 = (ahi - ahi0) / TWO16
+    local alo0 = alo % TWO16
+    local alo1 = (alo - alo0) / TWO16
+    local bhi0 = bhi % TWO16
+    local bhi1 = (bhi - bhi0) / TWO16
+    local blo0 = blo % TWO16
+    local blo1 = (blo - blo0) / TWO16
+    local mid, m0, hi, lo
+
     -- compute the different order terms with adicities 2^64, 2^32, 2^0
-    local t64hi, t64lo = mul32(ahi, bhi)
-    local xhi, xlo = mul32(ahi, blo)
-    local yhi, ylo = mul32(bhi, alo)
-    local t32hi, t32lo = add64(xhi, xlo, yhi, ylo)
-    local t0hi, t0lo = mul32(alo, blo)
+    -- t64 = mul32(ahi, bhi)
+    mid = ahi1 * bhi0 + ahi0 * bhi1
+    m0 = mid % TWO16
+    local t64lo = ahi0 * bhi0 + m0 * TWO16
+    local t64hi = ahi1 * bhi1 + (mid - m0) / TWO16
+    if t64lo >= TWO32 then
+        t64lo = t64lo - TWO32
+        t64hi = t64hi + 1
+    end
+    -- x = mul32(ahi, blo)
+    mid = ahi1 * blo0 + ahi0 * blo1
+    m0 = mid % TWO16
+    local xlo = ahi0 * blo0 + m0 * TWO16
+    local xhi = ahi1 * blo1 + (mid - m0) / TWO16
+    if xlo >= TWO32 then
+        xlo = xlo - TWO32
+        xhi = xhi + 1
+    end
+    -- y = mul32(bhi, alo)
+    mid = bhi1 * alo0 + bhi0 * alo1
+    m0 = mid % TWO16
+    local ylo = bhi0 * alo0 + m0 * TWO16
+    local yhi = bhi1 * alo1 + (mid - m0) / TWO16
+    if ylo >= TWO32 then
+        ylo = ylo - TWO32
+        yhi = yhi + 1
+    end
+    -- t32 = add64(x, y)
+    local t32lo = xlo + ylo
+    local t32hi = xhi + yhi
+    if t32lo >= TWO32 then
+        t32lo = t32lo - TWO32
+        t32hi = t32hi + 1
+    end
+    if t32hi >= TWO32 then t32hi = t32hi - TWO32 end
+    -- t0 = mul32(alo, blo)
+    mid = alo1 * blo0 + alo0 * blo1
+    m0 = mid % TWO16
+    local t0lo = alo0 * blo0 + m0 * TWO16
+    local t0hi = alo1 * blo1 + (mid - m0) / TWO16
+    if t0lo >= TWO32 then
+        t0lo = t0lo - TWO32
+        t0hi = t0hi + 1
+    end
 
     -- Partially reduce term_0 and term_32 modulo M61() individually to not deal
     -- with a possible carry bit (thanks @https://github.com/WTFHCN for catching
@@ -265,24 +318,67 @@ local function multiply_modM61(a_hi, a_lo, b_hi, b_lo)
     -- any case and the reduced sizes do not cause troubles with the available
     -- 64 bits.
     -- term_0 = (term_0 & M61()) + (term_0 >> 61);
-    t0hi, t0lo = add64(t0hi % TWO29, t0lo, 0, floor(t0hi / TWO29))
+    -- t0 = add64(t0hi % TWO29, t0lo, 0, floor(t0hi / TWO29))
+    lo = t0lo + floor(t0hi / TWO29)
+    hi = t0hi % TWO29 + 0
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    t0hi, t0lo = hi, lo
     -- term_0 += ((term_32 >> 29) + (term_32 << 32)) & M61();
-    local shi, slo = shr64(t32hi, t32lo, 29)
-    shi, slo = add64(shi, slo, t32lo, 0)
-    t0hi, t0lo = add64(t0hi, t0lo, shi % TWO29, slo)
+    -- s = shr64(t32, 29), with pow2[29] = TWO29 and pow2[32 - 29] = 8
+    local shi, slo = floor(t32hi / TWO29), floor(t32lo / TWO29) + (t32hi % TWO29) * 8
+    -- s = add64(s, t32lo, 0)
+    lo = slo + 0
+    hi = shi + t32lo
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    shi, slo = hi, lo
+    -- t0 = add64(t0, shi % TWO29, slo)
+    lo = t0lo + slo
+    hi = t0hi + shi % TWO29
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    t0hi, t0lo = hi, lo
 
     -- The lower 61 bits of term_0 are now the lower 61 bits of the result that
     -- we need. Now extract the upper 61 of the result so that we can compute
     -- the result of the multiplication modulo M61()
     -- u64 ab61 = (term_64 << 3) | (term_0 >> 61);
-    local abhi, ablo = shl64(t64hi, t64lo, 3)
+    -- ab = shl64(t64, 3), with pow2[32 - 3] = TWO29 and pow2[3] = 8
+    local abhi, ablo = (t64hi % TWO29) * 8 + floor(t64lo / TWO29), (t64lo % TWO29) * 8
     abhi, ablo = or64(abhi, ablo, 0, floor(t0hi / TWO29))
 
     -- finally take the result modulo M61 which is computed by exploiting
     -- that M61 is a mersenne prime, particularly, if a * b = q * 2^61 + r
     -- then a * b = (q + r) (mod 2^61 - 1)
-    local rhi, rlo = add64(t0hi % TWO29, t0lo, abhi, ablo)
-    if not lt64(rhi, rlo, M61_HI, M61_LO) then rhi, rlo = sub64(rhi, rlo, M61_HI, M61_LO) end
+    -- r = add64(t0hi % TWO29, t0lo, ab)
+    local rlo = t0lo + ablo
+    local rhi = t0hi % TWO29 + abhi
+    if rlo >= TWO32 then
+        rlo = rlo - TWO32
+        rhi = rhi + 1
+    end
+    if rhi >= TWO32 then rhi = rhi - TWO32 end
+    -- if not lt64(r, M61) then r = sub64(r, M61) end
+    if not (rhi < M61_HI or (rhi == M61_HI and rlo < M61_LO)) then
+        lo = rlo - M61_LO
+        hi = rhi - M61_HI
+        if lo < 0 then
+            lo = lo + TWO32
+            hi = hi - 1
+        end
+        if hi < 0 then hi = hi + TWO32 end
+        rhi, rlo = hi, lo
+    end
     return rhi, rlo
 end
 HighsHashHelpers.multiply_modM61 = multiply_modM61
@@ -371,7 +467,15 @@ local function pair_hash(k, a, b)
         lo = lo - TWO32
         hi = hi + 1
     end
-    return (hi + mullo32(xhi, ylo) + mullo32(xlo, yhi)) % TWO32, lo
+    -- mullo32(xhi, ylo) and mullo32(xlo, yhi), written out; the halves of
+    -- ylo (b0, b1) and of xlo (a0, a1) are those computed above
+    local c0 = xhi % TWO16
+    local c1 = (xhi - c0) / TWO16
+    local m1 = (c0 * b0 + ((c1 * b0 + c0 * b1) % TWO16) * TWO16) % TWO32
+    local d0 = yhi % TWO16
+    local d1 = (yhi - d0) / TWO16
+    local m2 = (a0 * d0 + ((a1 * d0 + a0 * d1) % TWO16) * TWO16) % TWO32
+    return (hi + m1 + m2) % TWO32, lo
 end
 HighsHashHelpers.pair_hash = pair_hash
 

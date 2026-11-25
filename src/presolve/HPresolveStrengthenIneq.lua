@@ -18,6 +18,7 @@ local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
 local pairAdd, pairSub, pairMinus, pairTimes, pairTimesNum =
     HighsCDouble.pairAdd, HighsCDouble.pairSub, HighsCDouble.pairMinus, HighsCDouble.pairTimes, HighsCDouble.pairTimesNum
+local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
 local math_max = math.max
 local band = bit.band
 
@@ -181,25 +182,54 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
 
                 H.vecClear(cover)
 
+                -- (lambda, a new object nothing else refers to, is kept in lh, ll during
+                -- the loop and written back after it; pairTimes, pairMinus and pairSub
+                -- written out)
+                local lh, ll = lambda.hi, lambda.lo
                 for i = indices.n, 1, -1 do
                     if i % 32 == 0 then H.tick() end -- (the port's yield point)
                     local index = indices[i - 1]
-                    -- delta = upper[index] * reducedcost[index], on pairs
+                    -- delta = upper[index] * reducedcost[index]: pairTimes(u.hi, u.lo, r.hi, r.lo)
                     local u, r = upper[index], reducedcost[index]
-                    local dhi, dlo = pairTimes(u.hi, u.lo, r.hi, r.lo)
+                    local ahi, alo, vhi, vlo = u.hi, u.lo, r.hi, r.lo
+                    local hi = ahi * vhi
+                    local s = factor * ahi
+                    local a1 = s - (s - ahi)
+                    local a2 = ahi - a1
+                    s = factor * vhi
+                    local b1 = s - (s - vhi)
+                    local b2 = vhi - b1
+                    local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+                    local c = alo * vhi
+                    local x = c + hi
+                    local z = x - c
+                    lo = lo + ((c - (x - z)) + (hi - z))
+                    hi = x
+                    c = ahi * vlo
+                    x = c + hi
+                    z = x - c
+                    local dhi, dlo = x, lo + ((c - (x - z)) + (hi - z))
 
                     -- upper[index]:le(1000.0) and reducedcost[index]:gt(smallVal) and (lambda - delta):le(smallVal)
                     local inCover = false
-                    if u.hi + u.lo <= 1000.0 and r.hi + r.lo > smallVal then
-                        local h, l = pairMinus(lambda.hi, lambda.lo, dhi, dlo)
-                        inCover = h + l <= smallVal
+                    if ahi + alo <= 1000.0 and vhi + vlo > smallVal then
+                        -- pairMinus(lh, ll, dhi, dlo), then its double
+                        local b = -dhi
+                        x = lh + b
+                        z = x - lh
+                        inCover = x + (((lh - (x - z)) + (b - z)) + ll - dlo) <= smallVal
                     end
                     if inCover then
                         H.vecPush(cover, index)
                     else
-                        lambda.hi, lambda.lo = pairSub(lambda.hi, lambda.lo, dhi, dlo) -- lambda:sub(delta)
+                        -- lambda:sub(delta): pairSub(lh, ll, dhi, dlo)
+                        local a = -dhi
+                        x = a + lh
+                        z = x - a
+                        lh, ll = x, (ll + ((a - (x - z)) + (lh - z))) - dlo
                     end
                 end
+                lambda.hi, lambda.lo = lh, ll
 
                 if cover.n == 0 or lambda:le(smallVal) then break end
 

@@ -591,6 +591,22 @@ source.
      is the entry itself. That test uses `rawequal`, because `~=` between
      two HighsCDoubles compares their values.
    - Time on planner_2: 0.555 to 0.546 of the snapshot.
+7. **adjustedUb/Lb and the cover loop's pairs written out.**
+   - What changed:
+     - `adjustedUbPair` and `adjustedLbPair` compute
+       `floor/ceil(boundVal ± feastol)` in place.
+     - The cover loop in `strengthenInequalities` runs `pairTimes`,
+       `pairMinus` and `pairSub` written out, with lambda held in two
+       locals.
+   - Why it is equivalent: the same operations in the same order.
+   - Time on planner_2: 0.546 to 0.539 of the snapshot; planner_1: 0.411
+     to 0.404.
+   - Tunings 1 to 7 together, on Lua 5.1 under Craftfolio's settings:
+
+     | Model | Faithful source | Build output |
+     |---|---|---|
+     | planner_2 | 104.4 s to 56.3 s | 81.3 s to 53.9 s |
+     | planner_1 | 11.6 s to 4.7 s | 7.8 s to 4.4 s |
 
 ## Listed differences from HiGHS
 

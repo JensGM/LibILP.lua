@@ -2151,9 +2151,25 @@ local function adjustedUbPair(self, col, bhi, blo)
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
 
     if self.mipsolver:isColIntegral(col) then
-        -- HighsCDouble.floor(boundVal + self:feastol()):double()
-        local h, l = pairFloor(pairPlusNum(bhi, blo, self:feastol()))
-        bound = h + l
+        -- HighsCDouble.floor(boundVal + self:feastol()):double(), written out:
+        -- pairPlusNum(bhi, blo, feastol), then pairFloor
+        local ft = self:feastol()
+        local x = bhi + ft
+        local z = x - bhi
+        local xhi, xlo = x, ((bhi - (x - z)) + (ft - z)) + blo
+        local dx = xhi + xlo
+        if (dx < 0 and -dx or dx) < 1 then
+            if dx == 0 or dx > 0 then bound = 0.0 + 0.0 else bound = -1.0 + 0.0 end
+        else
+            local floor_x = math_floor(dx)
+            local b = -floor_x
+            local s = xhi + b
+            z = s - xhi
+            local f = math_floor(s + (((xhi - (s - z)) + (b - z)) + xlo))
+            s = floor_x + f
+            z = s - floor_x
+            bound = s + ((floor_x - (s - z)) + (f - z))
+        end
         accept = bound < col_upper_[col] and col_upper_[col] - bound > 1000.0 * self:feastol() * math_abs(bound)
     else
         -- With an infinite bound (or boundVal) C++'s HighsCDouble difference
@@ -2200,8 +2216,24 @@ local function adjustedLbPair(self, col, bhi, blo)
 
     if self.mipsolver:isColIntegral(col) then
         -- HighsCDouble.ceil(boundVal - self:feastol()):double()
-        local h, l = pairCeil(pairMinusNum(bhi, blo, self:feastol()))
-        bound = h + l
+        -- written out: pairMinusNum(bhi, blo, feastol), then pairCeil
+        local nft = -self:feastol()
+        local x = bhi + nft
+        local z = x - bhi
+        local xhi, xlo = x, ((bhi - (x - z)) + (nft - z)) + blo
+        local dx = xhi + xlo
+        if (dx < 0 and -dx or dx) < 1 then
+            if dx == 0 or dx < 0 then bound = 0.0 + 0.0 else bound = 1.0 + 0.0 end
+        else
+            local ceil_x = math_ceil(dx)
+            local b = -ceil_x
+            local s = xhi + b
+            z = s - xhi
+            local f = math_ceil(s + (((xhi - (s - z)) + (b - z)) + xlo))
+            s = ceil_x + f
+            z = s - ceil_x
+            bound = s + ((ceil_x - (s - z)) + (f - z))
+        end
         accept = bound > col_lower_[col] and bound - col_lower_[col] > 1000.0 * self:feastol() * math_abs(bound)
     else
         -- (an infinite bound: as in adjustedUb, decided without a NaN)

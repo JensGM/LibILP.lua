@@ -572,6 +572,15 @@ source.
        on the constant 0 is dropped, because 0 is never NaN.
      - `updateValue` reuses its pair tables and bound scratch.
    - Time on planner_2: 0.61 to 0.50; lot_small_s1: 0.88 to 0.70.
+5. **propagateRowUpper/Lower written out on pairs.**
+   - What changed: each entry's contribution, residual and bound (minus,
+     divide, abs, times `kHighsTiny`) are written out in place: one helper
+     call per entry instead of six. `propagate`'s per-round lambdas are
+     inlined.
+   - Why it is equivalent: the same reasons as tunings 2 and 4.
+   - Times from here on were taken under Craftfolio's settings.
+   - Time per entry: 483 ns to 355 ns.
+   - Time on planner_2: 0.561 to 0.555 of the snapshot.
 
 ## Listed differences from HiGHS
 

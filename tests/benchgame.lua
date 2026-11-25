@@ -2,7 +2,7 @@
 -- LibILP.pump as the game's OnUpdate does, so that the two outputs compare line by line.
 -- From the addon folder:
 --
---   lua-5.1 -e "dofile('tests/bit51.lua')" tests/benchgame.lua [budget ms] [--ticks]
+--   lua-5.1 -e "dofile('tests/bit51.lua')" tests/benchgame.lua [budget ms] [--ticks] [--gc]
 --   luajit -joff -e "dofile('tests/bit51.lua')" tests/benchgame.lua [budget ms] [--ticks]
 --
 -- The clock is os.clock (CPU seconds); frames are calls of LibILP.pump, with no time between
@@ -14,13 +14,14 @@ local lib = LibILP
 local H = lib.highs
 io.stdout:setvbuf("no")
 
-local budget, ticks = 185, false
+local budget, ticks, gc = 185, false, false
 for _, a in ipairs(arg) do
-    if a == "--ticks" then ticks = true else budget = tonumber(a) or budget end
+    if a == "--ticks" then ticks = true elseif a == "--gc" then gc = true else budget = tonumber(a) or budget end
 end
 
+-- --gc runs `/libilp bench gc` instead: the solve at the collector's pause as it is, 200 and 400.
 local pumps = 0
-lib.bench.start(budget / 1000)
+if gc then lib.bench.startGc(budget / 1000) else lib.bench.start(budget / 1000) end
 while lib.pump() > 0 do pumps = pumps + 1 end
 print(("pumps %d"):format(pumps))
 

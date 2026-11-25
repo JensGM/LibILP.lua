@@ -5,6 +5,10 @@
 --
 --   lua-5.1 -e "dofile('tests/bit51.lua')" tests/benchgame.lua [budget in ms]
 --
+-- `/libilp bench gc [ms]` runs the solve with different collector pauses instead (see startGc).
+-- In the game the lines go to a window with an edit box, to select and copy; outside it they
+-- are printed.
+--
 -- Everything runs in jobs of LibILP.spawn / runAsync, so that no frame is held long. It prints:
 --  * ns per operation of a few interpreter loops (the empty loop's cost subtracted, best of REPS);
 --  * the cost of one clock read and of one H.tick with (interval 1) and without a clock read;
@@ -36,11 +40,68 @@ local function clock()
 end
 local rawClock = profilestop or osClock
 
--- One line of output: the chat frame in the game, print elsewhere (Bench.out can be replaced).
+-- The output window of the game: the lines of the run in an edit box, to select and copy
+-- (Ctrl+A, Ctrl+C). Made at the first line; nil outside the game.
+local lines = {}
+local window
+local function showWindow()
+    local CreateFrame, UIParent = rawget(_G, "CreateFrame"), rawget(_G, "UIParent")
+    if not CreateFrame or not UIParent then return nil end
+    if not window then
+        local name = "LibILPBenchFrame"
+        window = CreateFrame("Frame", name, UIParent, "ButtonFrameTemplate")
+        window:SetSize(760, 360)
+        window:SetPoint("CENTER")
+        window:SetFrameStrata("DIALOG")
+        window:SetToplevel(true)
+        window:SetClampedToScreen(true)
+        local hidePortrait, hideAttic = rawget(_G, "ButtonFrameTemplate_HidePortrait"), rawget(_G, "ButtonFrameTemplate_HideAttic")
+        if hidePortrait then hidePortrait(window) end
+        if hideAttic then hideAttic(window) end
+        if type(window.Inset) == "table" then window.Inset:Hide() end
+        if type(window.SetTitle) == "function" then
+            window:SetTitle("LibILP benchmark")
+        elseif type(window.TitleText) == "table" then
+            window.TitleText:SetText("LibILP benchmark")
+        end
+        window:EnableMouse(true)
+        window:SetMovable(true)
+        window:RegisterForDrag("LeftButton")
+        window:SetScript("OnDragStart", window.StartMoving)
+        window:SetScript("OnDragStop", window.StopMovingOrSizing)
+        local special = rawget(_G, "UISpecialFrames")
+        if type(special) == "table" then special[#special + 1] = name end -- close on Escape
+        local scroll = CreateFrame("ScrollFrame", nil, window, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", 14, -30)
+        scroll:SetPoint("BOTTOMRIGHT", -34, 14)
+        local edit = CreateFrame("EditBox", nil, scroll)
+        edit:SetMultiLine(true)
+        edit:SetAutoFocus(false)
+        edit:SetMaxLetters(0) -- no limit
+        edit:SetMaxBytes(0)
+        local font = rawget(_G, "ChatFontNormal")
+        if font then edit:SetFontObject(font) end
+        edit:SetWidth(700)
+        edit:SetScript("OnEscapePressed", function() window:Hide() end)
+        -- read-only: whatever is typed, the text stays as it was
+        edit:SetScript("OnTextChanged", function(self, typed)
+            if typed and self:GetText() ~= window.text then self:SetText(window.text) end
+        end)
+        scroll:SetScrollChild(edit)
+        window.edit = edit
+        window:SetScript("OnHide", function() edit:ClearFocus() end)
+    end
+    window:Show()
+    return window
+end
+
+-- One line of output: the window in the game, print elsewhere (Bench.out can be replaced).
 function Bench.out(text)
-    local chat = rawget(_G, "DEFAULT_CHAT_FRAME")
-    if chat then
-        chat:AddMessage(text)
+    local shown = showWindow()
+    if shown then
+        lines[#lines + 1] = text
+        shown.text = concat(lines, "\n")
+        shown.edit:SetText(shown.text)
     else
         local p = rawget(_G, "print")
         if p then p(text) end
@@ -290,8 +351,20 @@ local function fmt(x)
     return format("%d", floor(x + 0.5))
 end
 
-local function solve(interval, budget, nextStep)
+-- One solve of the fixed MIP. With `pause`, the collector's pause is set to it for the length of
+-- the solve and set back after (the line then starts "p<pause>" instead of "i<interval>").
+local function solve(interval, budget, nextStep, pause)
+    local label = pause and ("p" .. pause) or ("i" .. interval)
+    local restore
+    local function setBack()
+        if restore then pcall(collectgarbage, "setpause", restore) end
+        restore = nil
+    end
     collectgarbage("collect")
+    if pause then
+        local ok, previous = pcall(collectgarbage, "setpause", pause)
+        if ok and type(previous) == "number" then restore = previous end
+    end
     local kb0 = collectgarbage("count")
     local tb = clock()
     local highs = Bench.buildModel()
@@ -319,22 +392,57 @@ local function solve(interval, budget, nextStep)
         onProgress = slice,
         onDone = function()
             slice()
+            setBack()
             local info = highs:getInfo()
             local wall = st.last - st.first
             local gap = st.frames > 1 and (wall - st.solver) / (st.frames - 1) or 0
             -- the mean slice leaves out the last one, which ends when the solve does
             local mean = st.frames > 1 and (st.solver - st.lastSlice) / (st.frames - 1) or st.solver
-            out("i%d: solver %.2f s, wall %.2f s, %d fr, slice %s/%s ms, gap %s ms, nodes %s, LP it %s, obj %.6g, warn %d, build %.2f s, KiB %d/%d",
-                interval, st.solver, wall, st.frames, fmt(mean * 1000), fmt(st.largest * 1000),
+            out("%s: solver %.2f s, wall %.2f s, %d fr, slice %s/%s ms, gap %s ms, nodes %s, LP it %s, obj %.6g, warn %d, build %.2f s, KiB %d/%d",
+                label, st.solver, wall, st.frames, fmt(mean * 1000), fmt(st.largest * 1000),
                 fmt(gap * 1000), tostring(info.mip_node_count), tostring(info.simplex_iteration_count),
                 info.objective_function_value or 0, warnings - w0, build, floor(kb0), floor(st.peak))
             nextStep()
         end,
         onError = function(message)
-            out("i%d: error %s", interval, tostring(message))
+            setBack()
+            out("%s: error %s", label, tostring(message))
             Bench.running = false
         end,
     })
+end
+
+-- `/libilp bench gc`: the same solve with the collector's pause as the client has it, then at
+-- 200 (Lua's default) and 400. A higher pause collects less often, so the heap grows further
+-- before a cycle starts: the last number of each line is the peak, in KiB.
+local PAUSES = { false, 200, 400 }
+
+function Bench.startGc(budget)
+    if Bench.running then
+        out("LibILP bench: already running")
+        return
+    end
+    Bench.running = true
+    lines = {} -- a new run, a new text
+    budget = budget or 0.185
+    listenWarnings()
+    collectgarbage("collect")
+    out("LibILP bench gc: budget %d ms, KiB %d, pause %s, stepmul %s (i1: the pause as it is; pN: pause N for the solve)",
+        floor(budget * 1000 + 0.5), floor(collectgarbage("count")), gcSetting("setpause"), gcSetting("setstepmul"))
+    local steps = {}
+    local function nextStep()
+        local step = table.remove(steps, 1)
+        if step then step() end
+    end
+    for _, pause in ipairs(PAUSES) do
+        steps[#steps + 1] = function() solve(1, budget, nextStep, pause or nil) end
+    end
+    steps[#steps + 1] = function()
+        collectgarbage("collect")
+        out("done: KiB %d after a full collect, pause %s", floor(collectgarbage("count")), gcSetting("setpause"))
+        Bench.running = false
+    end
+    nextStep()
 end
 
 -- Starts the benchmark (budget: the frame budget of the solves, in seconds).
@@ -344,6 +452,7 @@ function Bench.start(budget)
         return
     end
     Bench.running = true
+    lines = {} -- a new run, a new text
     budget = budget or 0.185
     listenWarnings()
     local version = rawget(_G, "GetBuildInfo")
@@ -414,12 +523,15 @@ local slash = rawget(_G, "SlashCmdList")
 if type(slash) == "table" then
     rawset(_G, "SLASH_LIBILP1", "/libilp")
     slash.LIBILP = function(text)
-        local word, ms = tostring(text or ""):match("^%s*(%S*)%s*(%S*)")
-        if word == "bench" then
-            local budget = tonumber(ms)
+        local word, second, third = tostring(text or ""):match("^%s*(%S*)%s*(%S*)%s*(%S*)")
+        if word == "bench" and second == "gc" then
+            local budget = tonumber(third)
+            Bench.startGc(budget and budget / 1000 or nil)
+        elseif word == "bench" then
+            local budget = tonumber(second)
             Bench.start(budget and budget / 1000 or nil)
         else
-            out("usage: /libilp bench [frame budget in ms, default 185]")
+            out("usage: /libilp bench [frame budget in ms, default 185], or /libilp bench gc [ms]")
         end
     end
 end

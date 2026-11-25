@@ -32,6 +32,11 @@ local MatrixFormat = H.MatrixFormat
 local kColwise, kRowwise, kRowwisePartitioned = MatrixFormat.kColwise, MatrixFormat.kRowwise,
     MatrixFormat.kRowwisePartitioned
 local kHighsTiny, kHighsZero, kHighsInf = H.kHighsTiny, H.kHighsZero, H.kHighsInf
+-- Hand-tuned (tests/bench/tuning-factor.md): in PRICE and collectAj, abs(x) < kHighsTiny is
+-- written x < kHighsTiny and x > kMinusHighsTiny, and abs(x) > kHighsTiny is written
+-- x > kHighsTiny or x < kMinusHighsTiny: the same answer for every x (for a NaN both are false
+-- under IEEE comparisons and both true in the game's), without the call of math.abs.
+local kMinusHighsTiny = -kHighsTiny
 local vec, vecNew, vecResize, vecAssign, vecPush, vecClear, vecCopy, vecEqual = H.vec, H.vecNew, H.vecResize,
     H.vecAssign, H.vecPush, H.vecClear, H.vecCopy, H.vecEqual
 local math_abs, math_floor, math_log, math_pow = math.abs, math.floor, math.log, math.pow
@@ -889,18 +894,21 @@ end
 function HighsSparseMatrix:applyScale(scale)
     local start_, index_, value_ = self.start_, self.index_, self.value_
     local scale_col, scale_row = scale.col, scale.row
+    -- (Hand-tuned: the scale of the outer loop's vector is read once per vector.)
     if self:isColwise() then
         for iCol = 0, self.num_col_ - 1 do
+            local col_scale = scale_col[iCol]
             for iEl = start_[iCol], start_[iCol + 1] - 1 do
                 local iRow = index_[iEl]
-                value_[iEl] = value_[iEl] * (scale_col[iCol] * scale_row[iRow])
+                value_[iEl] = value_[iEl] * (col_scale * scale_row[iRow])
             end
         end
     else
         for iRow = 0, self.num_row_ - 1 do
+            local row_scale = scale_row[iRow]
             for iEl = start_[iRow], start_[iRow + 1] - 1 do
                 local iCol = index_[iEl]
-                value_[iEl] = value_[iEl] * (scale_col[iCol] * scale_row[iRow])
+                value_[iEl] = value_[iEl] * (scale_col[iCol] * row_scale)
             end
         end
     end
@@ -937,18 +945,21 @@ end
 function HighsSparseMatrix:unapplyScale(scale)
     local start_, index_, value_ = self.start_, self.index_, self.value_
     local scale_col, scale_row = scale.col, scale.row
+    -- (Hand-tuned: the scale of the outer loop's vector is read once per vector.)
     if self:isColwise() then
         for iCol = 0, self.num_col_ - 1 do
+            local col_scale = scale_col[iCol]
             for iEl = start_[iCol], start_[iCol + 1] - 1 do
                 local iRow = index_[iEl]
-                value_[iEl] = value_[iEl] / (scale_col[iCol] * scale_row[iRow])
+                value_[iEl] = value_[iEl] / (col_scale * scale_row[iRow])
             end
         end
     else
         for iRow = 0, self.num_row_ - 1 do
+            local row_scale = scale_row[iRow]
             for iEl = start_[iRow], start_[iRow + 1] - 1 do
                 local iCol = index_[iEl]
-                value_[iEl] = value_[iEl] / (scale_col[iCol] * scale_row[iRow])
+                value_[iEl] = value_[iEl] / (scale_col[iCol] * row_scale)
             end
         end
     end
@@ -1364,7 +1375,9 @@ function HighsSparseMatrix:priceByColumn(quad_precision, result, column, debug_r
     local start_, index_, value_ = self.start_, self.index_, self.value_
     local column_array = column.array
     local result_array, result_index = result.array, result.index
-    result.count = 0
+    -- (Hand-tuned: result.count is held in a local.)
+    local result_count = 0
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     for iCol = 0, self.num_col_ - 1 do
         if iCol % 256 == 255 then H.tick() end -- (the port's yield point)
         local value = 0
@@ -1383,12 +1396,13 @@ function HighsSparseMatrix:priceByColumn(quad_precision, result, column, debug_r
                 value = value + column_array[index_[iEl]] * value_[iEl]
             end
         end
-        if math_abs(value) > kHighsTiny then
+        if value > kHighsTiny or value < kMinusHighsTiny then
             result_array[iCol] = value
-            result_index[result.count] = iCol
-            result.count = result.count + 1
+            result_index[result_count] = iCol
+            result_count = result_count + 1
         end
     end
+    result.count = result_count
 end
 
 function HighsSparseMatrix:priceByRow(quad_precision, result, column, debug_report)
@@ -1411,6 +1425,7 @@ local function priceByRowDenseResult(self, result, column, from_index)
     local start_, p_end_, index_, value_ = self.start_, self.p_end_, self.index_, self.value_
     local column_index, column_array = column.index, column.array
     local partitioned = self.format_ == kRowwisePartitioned
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     for ix = from_index, column.count - 1 do
         if ix % 32 == 31 then H.tick() end -- (the port's yield point)
         local iRow = column_index[ix]
@@ -1427,7 +1442,7 @@ local function priceByRowDenseResult(self, result, column, from_index)
             local iCol = index_[iEl]
             local value0 = result[iCol]
             local value1 = value0 + multiplier * value_[iEl]
-            result[iCol] = (math_abs(value1) < kHighsTiny) and kHighsZero or value1
+            result[iCol] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
     end
 end
@@ -1477,11 +1492,15 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
     local column_index, column_array = column.index, column.array
     local result_array, result_index = result.array, result.index
     local partitioned = self.format_ == kRowwisePartitioned
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loops)
     -- todo @Julian: Setting up the sparse vector sum is equivalent to calling
     -- HVector::setup() I think there should instead be overloads where the result
     -- vector is of type HVectorQuad for the future and not the boolean parameter
     -- quad_precision. Then the buffer can be maintained similar to row_ap.
-    local sum = sumNew(quad_precision and num_col_ or nil)
+    --
+    -- (Hand-tuned: the sum is made only when quad_precision, the one case that uses it; the C++
+    -- object is empty otherwise. result.count is held in a local while hyper-sparse PRICE runs.)
+    local sum = quad_precision and sumNew(num_col_) or nil
     -- (Continue) hyper-sparse row-wise PRICE with possible switches to
     -- standard row-wise PRICE either immediately based on historical
     -- density or during hyper-sparse PRICE if there is too much fill-in
@@ -1492,6 +1511,7 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
     -- that result.index is still of correct size
     if expected_density <= kHyperPriceDensity then
         local inv_num_col = 1.0 / num_col_
+        local result_count = result.count
         for ix = next_index, column.count - 1 do
             if ix % 32 == 31 then H.tick() end -- (the port's yield point)
             local iRow = column_index[ix]
@@ -1504,8 +1524,8 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
             end
             -- Possibly switch to standard row-wise price
             local row_num_nz = to_iEl - start_[iRow]
-            local local_density = (1.0 * result.count) * inv_num_col
-            local switch_to_dense = result.count + row_num_nz >= num_col_ or local_density > switch_density
+            local local_density = (1.0 * result_count) * inv_num_col
+            local switch_to_dense = result_count + row_num_nz >= num_col_ or local_density > switch_density
             if switch_to_dense then break end
             local multiplier = column_array[iRow]
             if multiplier ~= 0 then
@@ -1517,15 +1537,17 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
                         local value0 = result_array[iCol]
                         local value1 = value0 + multiplier * value_[iEl]
                         if value0 == 0 then
-                            result_index[result.count] = iCol
-                            result.count = result.count + 1
+                            result_index[result_count] = iCol
+                            result_count = result_count + 1
                         end
-                        result_array[iCol] = (math_abs(value1) < kHighsTiny) and kHighsZero or value1
+                        result_array[iCol] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or
+                            value1
                     end
                 end
             end
             next_index = ix + 1
         end
+        result.count = result_count
     end
     if quad_precision then sumCleanupTiny(sum) end
     if next_index < column.count then
@@ -1550,17 +1572,18 @@ function HighsSparseMatrix:priceByRowWithSwitch(quad_precision, result, column, 
         else
             priceByRowDenseResult(self, result_array, column, next_index)
             -- Determine indices of nonzeros in result
-            result.count = 0
+            local result_count = 0
             for iCol = 0, num_col_ - 1 do
                 if iCol % 512 == 511 then H.tick() end -- (the port's yield point)
                 local value1 = result_array[iCol]
-                if math_abs(value1) < kHighsTiny then
+                if value1 < kHighsTiny and value1 > kMinusHighsTiny then
                     result_array[iCol] = 0
                 else
-                    result_index[result.count] = iCol
-                    result.count = result.count + 1
+                    result_index[result_count] = iCol
+                    result_count = result_count + 1
                 end
             end
+            result.count = result_count
         end
     else
         if quad_precision then
@@ -1630,16 +1653,19 @@ function HighsSparseMatrix:collectAj(column, use_col, multiplier)
     local start_, index_, value_ = self.start_, self.index_, self.value_
     local column_array, column_index = column.array, column.index
     if use_col < self.num_col_ then
+        -- (Hand-tuned: column.count is held in a local.)
+        local column_count = column.count
         for iEl = start_[use_col], start_[use_col + 1] - 1 do
             local iRow = index_[iEl]
             local value0 = column_array[iRow]
             local value1 = value0 + multiplier * value_[iEl]
             if value0 == 0 then
-                column_index[column.count] = iRow
-                column.count = column.count + 1
+                column_index[column_count] = iRow
+                column_count = column_count + 1
             end
-            column_array[iRow] = (math_abs(value1) < kHighsTiny) and kHighsZero or value1
+            column_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
+        column.count = column_count
     else
         local iRow = use_col - self.num_col_
         local value0 = column_array[iRow]
@@ -1648,7 +1674,7 @@ function HighsSparseMatrix:collectAj(column, use_col, multiplier)
             column_index[column.count] = iRow
             column.count = column.count + 1
         end
-        column_array[iRow] = (math_abs(value1) < kHighsTiny) and kHighsZero or value1
+        column_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
     end
 end
 

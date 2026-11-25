@@ -145,6 +145,19 @@ function Constraint:score(lhs)
     end
 end
 
+-- Constraint.score(c, lhs) for the loops of this file (c is a Constraint):
+-- stdmax(0., d) written out with its tests in the same order (isnan(0.) is
+-- false: it is left out), then negated
+local function cscore(c, lhs)
+    local sense = c.sense
+    if sense == Equal then return -math_abs(lhs - c.rhs) end
+    local d
+    if sense == Lte then d = lhs - c.rhs else d = c.rhs - lhs end
+    local m = 0.
+    if not (d ~= d or (d == 0 and d == 1)) and 0. < d then m = d end
+    return -m
+end
+
 -- A potential new value for a variable, including its score.
 local Move = {}
 fj.Move = Move
@@ -298,7 +311,7 @@ function Problem:resetIncumbent(initialValues)
             cstr.incumbentLhs = cstr.incumbentLhs + vc.coeff * incumbentAssignment[vc.idx]
         end
 
-        if cstr:score(cstr.incumbentLhs) < -self.violationTolerance then
+        if cscore(cstr, cstr.incumbentLhs) < -self.violationTolerance then
             cstr.violatedIdx = violatedConstraints.n
             vecPush(violatedConstraints, cIdx)
         else
@@ -335,7 +348,7 @@ function Problem:setValue(varIdx, newValue, f)
         local oldLhs = cstr.incumbentLhs
         local newLhs = oldLhs + cstrCoeff.coeff * delta
         cstr.incumbentLhs = newLhs
-        local newCost = cstr:score(newLhs)
+        local newCost = cscore(cstr, newLhs)
 
         -- Add/remove from the violatedConstraints list.
         if newCost < -violationTolerance and cstr.violatedIdx == -1 then
@@ -381,9 +394,9 @@ local function modifyMove(mod, problem, move)
     local c = problem.constraints[mod.constraintIdx]
     local incumbent = problem.incumbentAssignment[mod.varIdx]
     local oldModifiedLhs = mod.oldLhs + mod.coeff * (move.value - incumbent)
-    local oldScoreTerm = c.weight * (c:score(oldModifiedLhs) - c:score(mod.oldLhs))
+    local oldScoreTerm = c.weight * (cscore(c, oldModifiedLhs) - cscore(c, mod.oldLhs))
     local newModifiedLhs = mod.newLhs + mod.coeff * (move.value - incumbent)
-    local newScoreTerm = c.weight * (c:score(newModifiedLhs) - c:score(mod.newLhs))
+    local newScoreTerm = c.weight * (cscore(c, newModifiedLhs) - cscore(c, mod.newLhs))
     move.score = move.score + (newScoreTerm - oldScoreTerm) -- (move.score += newScoreTerm - oldScoreTerm)
 end
 fj.modifyMove = modifyMove
@@ -416,6 +429,23 @@ local function pairLess(a, b)
     return a.second < b.second
 end
 
+-- bestShiftBuffer.push_back({ first, second }): the pair table left in the slot
+-- by an earlier call is filled again (the buffer's tables are read only here,
+-- through their slots, and the sort only permutes them within [0, n))
+local function pushShift(buffer, first, second)
+    local n = buffer.n
+    local item = buffer[n]
+    if item then
+        item.first, item.second = first, second
+    else
+        buffer[n] = { first = first, second = second }
+    end
+    buffer.n = n + 1
+end
+
+-- (the constraint's one or two bound pairs: written before they are read)
+local constraintBounds = {}
+
 function JumpMove:updateValue(problem, varIdx)
     local equalityTolerance = self.equalityTolerance
     local bestShiftBuffer = self.bestShiftBuffer
@@ -428,7 +458,6 @@ function JumpMove:updateValue(problem, varIdx)
 
     local currentSlope = 0.0
 
-    local constraintBounds = {}
     local cells = var.coeffs
     for k = 0, cells.n - 1 do
         if k % 512 == 511 then H.tick() end -- (the port's yield point: a long column)
@@ -471,20 +500,20 @@ function JumpMove:updateValue(problem, varIdx)
             if validFirst > currentValue then
                 currentSlope = currentSlope - constraint.weight
                 if validFirst < upper then
-                    vecPush(bestShiftBuffer, { first = validFirst, second = constraint.weight })
+                    pushShift(bestShiftBuffer, validFirst, constraint.weight)
                 end
             end
 
             if validSecond <= currentValue then
                 currentSlope = currentSlope + constraint.weight
             elseif validSecond < upper then
-                vecPush(bestShiftBuffer, { first = validSecond, second = constraint.weight })
+                pushShift(bestShiftBuffer, validSecond, constraint.weight)
             end
         end
     end
 
-    if isfinite(lower) then vecPush(bestShiftBuffer, { first = lower, second = 0 }) end
-    if isfinite(upper) then vecPush(bestShiftBuffer, { first = upper, second = 0 }) end
+    if isfinite(lower) then pushShift(bestShiftBuffer, lower, 0) end
+    if isfinite(upper) then pushShift(bestShiftBuffer, upper, 0) end
     -- std::sort(bestShiftBuffer.begin(), bestShiftBuffer.end()): equal pairs
     -- are interchangeable, so any sort gives the same sequence; it is
     -- libstdc++'s algorithm all the same (H.std_sort, in Lua so that a long
@@ -672,6 +701,15 @@ function FeasibilityJumpSolver:init(initialValues)
     end
 end
 
+-- self:bestMove(varIdx).score without the Move table: the best score starts at
+-- -inf (Move.undef()) and takes the one move's score if that is greater
+local function bestMoveScore(self, varIdx)
+    local bestScore = -inf
+    local move = self.jumpMove.moves[varIdx]
+    if move.score > bestScore then bestScore = move.score end
+    return bestScore
+end
+
 function FeasibilityJumpSolver:selectVariable()
     local problem = self.problem
     local rng = self.rng
@@ -687,9 +725,9 @@ function FeasibilityJumpSolver:selectVariable()
         for _ = 0, sampleSize - 1 do
             local setidx = rng:next() % goodVarsSet.n
             local varIdx = goodVarsSet[setidx]
-            local move = self:bestMove(varIdx)
-            if move.score > bestScore then
-                bestScore = move.score
+            local moveScore = bestMoveScore(self, varIdx) -- self:bestMove(varIdx).score
+            if moveScore > bestScore then
+                bestScore = moveScore
                 bestVar = varIdx
             end
         end
@@ -713,9 +751,9 @@ function FeasibilityJumpSolver:selectVariable()
         local coeffs = constraint.coeffs
         for k = 0, coeffs.n - 1 do
             local cell = coeffs[k]
-            local move = self:bestMove(cell.idx)
-            if move.score > bestScore then
-                bestScore = move.score
+            local moveScore = bestMoveScore(self, cell.idx) -- self:bestMove(cell.idx).score
+            if moveScore > bestScore then
+                bestScore = moveScore
                 bestVarIdx = cell.idx
             end
         end
@@ -741,11 +779,11 @@ function FeasibilityJumpSolver:updateWeights()
         dt = dt + problem.vars.n
         for varIdx = 0, problem.vars.n - 1 do
             if varIdx % 256 == 255 then H.tick() end -- (the port's yield point)
-            self:forEachMove(varIdx, function(move)
-                -- -= to align objective minimization with score maximization
-                move.score = move.score - weightUpdateIncrement * problem.vars[varIdx].objectiveCoeff *
-                    (move.value - problem.incumbentAssignment[varIdx])
-            end)
+            -- (self:forEachMove(varIdx, f) is f(self.jumpMove.moves[varIdx]): the lambda written out)
+            local move = self.jumpMove.moves[varIdx]
+            -- -= to align objective minimization with score maximization
+            move.score = move.score - weightUpdateIncrement * problem.vars[varIdx].objectiveCoeff *
+                (move.value - problem.incumbentAssignment[varIdx])
         end
     else
         local violatedConstraints = problem.violatedConstraints
@@ -761,13 +799,14 @@ function FeasibilityJumpSolver:updateWeights()
             for kk = 0, coeffs.n - 1 do
                 if kk % 128 == 127 then H.tick() end -- (the port's yield point: a long row)
                 local cell = coeffs[kk]
-                self:forEachMove(cell.idx, function(move)
+                do -- (self:forEachMove(cell.idx, function(move) ... end), written out)
+                    local move = self.jumpMove.moves[cell.idx]
                     local candidateLhs = constraint.incumbentLhs +
                         cell.coeff * (move.value - problem.incumbentAssignment[cell.idx])
                     local diff = weightUpdateIncrement *
-                        (constraint:score(candidateLhs) - constraint:score(constraint.incumbentLhs))
+                        (cscore(constraint, candidateLhs) - cscore(constraint, constraint.incumbentLhs))
                     move.score = move.score + diff
-                end)
+                end
 
                 self:updateGoodMoves(cell.idx)
             end
@@ -796,12 +835,12 @@ end
 
 function FeasibilityJumpSolver:bestMove(varIdx)
     local best = Move.undef()
-    self:forEachMove(varIdx, function(move)
-        if move.score > best.score then
-            best.value = move.value
-            best.score = move.score
-        end
-    end)
+    -- (self:forEachMove(varIdx, function(move) ... end), written out)
+    local move = self.jumpMove.moves[varIdx]
+    if move.score > best.score then
+        best.value = move.value
+        best.score = move.score
+    end
 
     return best
 end
@@ -815,7 +854,8 @@ function FeasibilityJumpSolver:doVariableMove(varIdx)
 
     -- Update the incumbent solution.
     self.totalEffort = self.totalEffort + problem:setValue(varIdx, newValue, function(mod)
-        self:forEachMove(mod.varIdx, function(move) modifyMove(mod, problem, move) end)
+        -- (self:forEachMove(mod.varIdx, function(move) modifyMove(mod, problem, move) end), written out)
+        modifyMove(mod, problem, self.jumpMove.moves[mod.varIdx])
         self:updateGoodMoves(mod.varIdx)
     end)
 
@@ -824,7 +864,7 @@ end
 
 function FeasibilityJumpSolver:updateGoodMoves(varIdx)
     local goodVarsSet, goodVarsSetIdx = self.goodVarsSet, self.goodVarsSetIdx
-    local anyGoodMoves = self:bestMove(varIdx).score > 0.
+    local anyGoodMoves = bestMoveScore(self, varIdx) > 0. -- self:bestMove(varIdx).score > 0.
     if anyGoodMoves and goodVarsSetIdx[varIdx] == -1 then
         -- Became good, add to good set.
         goodVarsSetIdx[varIdx] = goodVarsSet.n
@@ -855,7 +895,8 @@ function FeasibilityJumpSolver:resetMoves(varIdx)
     self.jumpMove:updateValue(problem, varIdx)
 
     local objectiveWeight = self.objectiveWeight
-    self:forEachMove(varIdx, function(move)
+    do -- (self:forEachMove(varIdx, function(move) ... end), written out)
+        local move = self.jumpMove.moves[varIdx]
         move.score = 0.0
         -- -= to align objective minimization with score maximization
         move.score = move.score - objectiveWeight * var.objectiveCoeff *
@@ -869,9 +910,9 @@ function FeasibilityJumpSolver:resetMoves(varIdx)
             local candidateLhs = constraint.incumbentLhs +
                 cell.coeff * (move.value - problem.incumbentAssignment[varIdx])
             move.score = move.score +
-                constraint.weight * (constraint:score(candidateLhs) - constraint:score(constraint.incumbentLhs))
+                constraint.weight * (cscore(constraint, candidateLhs) - cscore(constraint, constraint.incumbentLhs))
         end
-    end)
+    end
 
     self:updateGoodMoves(varIdx)
 end

@@ -23,12 +23,10 @@
 local H = LibILP.highs
 
 local HighsCDouble = H.HighsCDouble
-local pairTimesNum, pairAdd = HighsCDouble.pairTimesNum, HighsCDouble.pairAdd
 local pairPlusNum, pairPlus = HighsCDouble.pairPlusNum, HighsCDouble.pairPlus
 local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
 local type = type
 local kHighsInf = H.kHighsInf or math.huge
-local math_abs = math.abs
 local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable = setmetatable
 
@@ -125,14 +123,14 @@ local function implVarLowerOf(sum, myVarLower, myImplVarLower, myImplVarLowerSou
 end
 
 -- void update(HighsInt& numInfs, HighsCDouble& activity, HighsInt direction,
---             double bound, double coefficient) const: returns numInfs
----@param activity HighsCDouble
----@param direction integer
----@param bound number
----@param coefficient number
----@return integer numInfs
-local function update(numInfs, activity, direction, bound, coefficient)
-    if math_abs(bound) ~= kHighsInf then
+--             double bound, double coefficient) const, on numInfVec[sum] and
+-- the HighsCDouble sumVec[sum] in place
+-- (std::abs(bound) != kHighsInf is written as two comparisons with the
+-- infinities: the same answer for every number, a NaN included, in the game
+-- as under IEEE comparisons)
+local function updateAt(numInfVec, sumVec, sum, direction, bound, coefficient)
+    if bound ~= kHighsInf and bound ~= -kHighsInf then
+        local activity = sumVec[sum]
         -- activity:add(direction * HighsCDouble.new(bound) * coefficient) on pairs:
         -- direction * CD(bound) is times(CD(bound), direction), then times(., coefficient)
         -- (direction is 1 or -1, coefficient a double: every caller has compared it with 0)
@@ -170,21 +168,48 @@ local function update(numInfs, activity, direction, bound, coefficient)
         z = x - hi
         activity.hi, activity.lo = x, (activity.lo + ((hi - (x - z)) + (h0 - z))) + lo
     else
-        numInfs = numInfs + direction
+        numInfVec[sum] = numInfVec[sum] + direction
     end
-    return numInfs
 end
 
 -- update with the activity as two numbers: returns numInfs, hi, lo
-local function updatePair(numInfs, hi, lo, direction, bound, coefficient)
-    if math_abs(bound) ~= kHighsInf then
-        local h, l = pairTimesNum(bound, 0.0, direction)
-        h, l = pairTimesNum(h, l, coefficient)
-        hi, lo = pairAdd(hi, lo, h, l)
-    else
-        numInfs = numInfs + direction
+-- (the pairTimesNum, pairTimesNum, pairAdd calls written out as in updateAt)
+local function updatePair(numInfs, ahi, alo, direction, bound, coefficient)
+    if bound ~= kHighsInf and bound ~= -kHighsInf then
+        -- h, l = pairTimesNum(bound, 0.0, direction)
+        local v = direction
+        local hi = bound * v
+        local s = factor * bound
+        local a1 = s - (s - bound)
+        local a2 = bound - a1
+        s = factor * v
+        local b1 = s - (s - v)
+        local b2 = v - b1
+        local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        local c = 0.0 * v
+        local x = c + hi
+        local z = x - c
+        local thi, tlo = x, lo + ((c - (x - z)) + (hi - z))
+        -- h, l = pairTimesNum(h, l, coefficient)
+        v = coefficient
+        hi = thi * v
+        s = factor * thi
+        a1 = s - (s - thi)
+        a2 = thi - a1
+        s = factor * v
+        b1 = s - (s - v)
+        b2 = v - b1
+        lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+        c = tlo * v
+        x = c + hi
+        z = x - c
+        hi, lo = x, lo + ((c - (x - z)) + (hi - z))
+        -- ahi, alo = pairAdd(ahi, alo, hi, lo)
+        x = hi + ahi
+        z = x - hi
+        return numInfs, x, (alo + ((hi - (x - z)) + (ahi - z))) + lo
     end
-    return numInfs, hi, lo
+    return numInfs + direction, ahi, alo
 end
 
 -- void update(HighsInt& numInfs, HighsCDouble& activity, double oldBound,
@@ -212,44 +237,40 @@ local function residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, bo
     return numInfs, hi, lo
 end
 
-local function handleVarUpper(self, sum, coefficient, myVarUpper, direction)
-    if coefficient > 0 then
-        self.numInfSumUpperOrig[sum] =
-            update(self.numInfSumUpperOrig[sum], self.sumUpperOrig[sum], direction, myVarUpper, coefficient)
-    else
-        self.numInfSumLowerOrig[sum] =
-            update(self.numInfSumLowerOrig[sum], self.sumLowerOrig[sum], direction, myVarUpper, coefficient)
+-- handleVarUpper(sum, coefficient, myVarUpper, direction) and the other three
+-- handlers are written out where they are called: each is one updateAt on
+-- the sum its branch on the sign of the coefficient picks
+--   handleVarUpper:     coefficient > 0: numInfSumUpperOrig, sumUpperOrig; else the LowerOrig pair
+--   handleVarLower:     coefficient > 0: numInfSumLowerOrig, sumLowerOrig; else the UpperOrig pair
+--   handleImplVarUpper: coefficient > 0: numInfSumUpper, sumUpper; else the Lower pair
+--   handleImplVarLower: coefficient > 0: numInfSumLower, sumLower; else the Upper pair
+-- and getImplVarUpper(sum, var) (implVarUpperOf with std::min) is written out
+-- as implUpperAt, with stdmin's NaN tests in the game-safe form of H.isnan.
+
+-- getImplVarUpper(sum, var): implVarUpperOf(sum, varUpper[var], implVarUpper[var], implVarUpperSource[var])
+local function implUpperAt(self, sum, var)
+    local myVarUpper = self.varUpper[var]
+    if self.implVarUpperSource[var] == sum then return myVarUpper end
+    -- stdmin(implVarUpper[var], myVarUpper)
+    local a = self.implVarUpper[var]
+    if a ~= a or (a == 0 and a == 1) or myVarUpper ~= myVarUpper or (myVarUpper == 0 and myVarUpper == 1) then
+        return a
     end
+    if myVarUpper < a then return myVarUpper end
+    return a
 end
 
-local function handleVarLower(self, sum, coefficient, myVarLower, direction)
-    if coefficient > 0 then
-        self.numInfSumLowerOrig[sum] =
-            update(self.numInfSumLowerOrig[sum], self.sumLowerOrig[sum], direction, myVarLower, coefficient)
-    else
-        self.numInfSumUpperOrig[sum] =
-            update(self.numInfSumUpperOrig[sum], self.sumUpperOrig[sum], direction, myVarLower, coefficient)
+-- getImplVarLower(sum, var): implVarLowerOf(sum, varLower[var], implVarLower[var], implVarLowerSource[var])
+local function implLowerAt(self, sum, var)
+    local myVarLower = self.varLower[var]
+    if self.implVarLowerSource[var] == sum then return myVarLower end
+    -- stdmax(implVarLower[var], myVarLower)
+    local a = self.implVarLower[var]
+    if a ~= a or (a == 0 and a == 1) or myVarLower ~= myVarLower or (myVarLower == 0 and myVarLower == 1) then
+        return a
     end
-end
-
-local function handleImplVarUpper(self, sum, coefficient, myImplVarUpper, direction)
-    if coefficient > 0 then
-        self.numInfSumUpper[sum] =
-            update(self.numInfSumUpper[sum], self.sumUpper[sum], direction, myImplVarUpper, coefficient)
-    else
-        self.numInfSumLower[sum] =
-            update(self.numInfSumLower[sum], self.sumLower[sum], direction, myImplVarUpper, coefficient)
-    end
-end
-
-local function handleImplVarLower(self, sum, coefficient, myImplVarLower, direction)
-    if coefficient > 0 then
-        self.numInfSumLower[sum] =
-            update(self.numInfSumLower[sum], self.sumLower[sum], direction, myImplVarLower, coefficient)
-    else
-        self.numInfSumUpper[sum] =
-            update(self.numInfSumUpper[sum], self.sumUpper[sum], direction, myImplVarLower, coefficient)
-    end
+    if a < myVarLower then return myVarLower end
+    return a
 end
 
 -- void updatedImplVarUpper(HighsInt sum, HighsInt var, double coefficient, double oldVarUpper,
@@ -257,53 +278,105 @@ end
 local function updatedImplVarUpperFrom(self, sum, var, coefficient, oldVarUpper, oldImplVarUpper,
                                        oldImplVarUpperSource)
     local oldVUpper = implVarUpperOf(sum, oldVarUpper, oldImplVarUpper, oldImplVarUpperSource)
-    local vUpper = self:getImplVarUpper(sum, var)
+    local vUpper = implUpperAt(self, sum, var)
 
     if vUpper == oldVUpper then return end
 
-    handleImplVarUpper(self, sum, coefficient, oldVUpper, -1)
-    handleImplVarUpper(self, sum, coefficient, vUpper, 1)
+    -- handleImplVarUpper(sum, coefficient, oldVUpper, -1), then (vUpper, 1)
+    if coefficient > 0 then
+        local numInfVec, sumVec = self.numInfSumUpper, self.sumUpper
+        updateAt(numInfVec, sumVec, sum, -1, oldVUpper, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, vUpper, coefficient)
+    else
+        local numInfVec, sumVec = self.numInfSumLower, self.sumLower
+        updateAt(numInfVec, sumVec, sum, -1, oldVUpper, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, vUpper, coefficient)
+    end
 end
 
 local function updatedImplVarLowerFrom(self, sum, var, coefficient, oldVarLower, oldImplVarLower,
                                        oldImplVarLowerSource)
     local oldVLower = implVarLowerOf(sum, oldVarLower, oldImplVarLower, oldImplVarLowerSource)
-    local vLower = self:getImplVarLower(sum, var)
+    local vLower = implLowerAt(self, sum, var)
 
     if vLower == oldVLower then return end
 
-    handleImplVarLower(self, sum, coefficient, oldVLower, -1)
-    handleImplVarLower(self, sum, coefficient, vLower, 1)
+    -- handleImplVarLower(sum, coefficient, oldVLower, -1), then (vLower, 1)
+    if coefficient > 0 then
+        local numInfVec, sumVec = self.numInfSumLower, self.sumLower
+        updateAt(numInfVec, sumVec, sum, -1, oldVLower, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, vLower, coefficient)
+    else
+        local numInfVec, sumVec = self.numInfSumUpper, self.sumUpper
+        updateAt(numInfVec, sumVec, sum, -1, oldVLower, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, vLower, coefficient)
+    end
 end
 
 --------------------------------------------------------------------------
 -- public
 --------------------------------------------------------------------------
 
+-- add and remove: handleVarUpper, handleVarLower, handleImplVarUpper,
+-- handleImplVarLower in this order (each changes a sum of its own)
 function HighsLinearSumBounds:add(sum, var, coefficient)
-    handleVarUpper(self, sum, coefficient, self.varUpper[var], 1)
-    handleVarLower(self, sum, coefficient, self.varLower[var], 1)
-    handleImplVarUpper(self, sum, coefficient, self:getImplVarUpper(sum, var), 1)
-    handleImplVarLower(self, sum, coefficient, self:getImplVarLower(sum, var), 1)
+    local myVarUpper, myVarLower = self.varUpper[var], self.varLower[var]
+    local implUpper, implLower = implUpperAt(self, sum, var), implLowerAt(self, sum, var)
+    if coefficient > 0 then
+        updateAt(self.numInfSumUpperOrig, self.sumUpperOrig, sum, 1, myVarUpper, coefficient)
+        updateAt(self.numInfSumLowerOrig, self.sumLowerOrig, sum, 1, myVarLower, coefficient)
+        updateAt(self.numInfSumUpper, self.sumUpper, sum, 1, implUpper, coefficient)
+        updateAt(self.numInfSumLower, self.sumLower, sum, 1, implLower, coefficient)
+    else
+        updateAt(self.numInfSumLowerOrig, self.sumLowerOrig, sum, 1, myVarUpper, coefficient)
+        updateAt(self.numInfSumUpperOrig, self.sumUpperOrig, sum, 1, myVarLower, coefficient)
+        updateAt(self.numInfSumLower, self.sumLower, sum, 1, implUpper, coefficient)
+        updateAt(self.numInfSumUpper, self.sumUpper, sum, 1, implLower, coefficient)
+    end
 end
 
 function HighsLinearSumBounds:remove(sum, var, coefficient)
-    handleVarUpper(self, sum, coefficient, self.varUpper[var], -1)
-    handleVarLower(self, sum, coefficient, self.varLower[var], -1)
-    handleImplVarUpper(self, sum, coefficient, self:getImplVarUpper(sum, var), -1)
-    handleImplVarLower(self, sum, coefficient, self:getImplVarLower(sum, var), -1)
+    local myVarUpper, myVarLower = self.varUpper[var], self.varLower[var]
+    local implUpper, implLower = implUpperAt(self, sum, var), implLowerAt(self, sum, var)
+    if coefficient > 0 then
+        updateAt(self.numInfSumUpperOrig, self.sumUpperOrig, sum, -1, myVarUpper, coefficient)
+        updateAt(self.numInfSumLowerOrig, self.sumLowerOrig, sum, -1, myVarLower, coefficient)
+        updateAt(self.numInfSumUpper, self.sumUpper, sum, -1, implUpper, coefficient)
+        updateAt(self.numInfSumLower, self.sumLower, sum, -1, implLower, coefficient)
+    else
+        updateAt(self.numInfSumLowerOrig, self.sumLowerOrig, sum, -1, myVarUpper, coefficient)
+        updateAt(self.numInfSumUpperOrig, self.sumUpperOrig, sum, -1, myVarLower, coefficient)
+        updateAt(self.numInfSumLower, self.sumLower, sum, -1, implUpper, coefficient)
+        updateAt(self.numInfSumUpper, self.sumUpper, sum, -1, implLower, coefficient)
+    end
 end
 
+-- handleVarUpper(sum, coefficient, oldVarUpper, -1), then (varUpper[var], 1)
 function HighsLinearSumBounds:updatedVarUpper(sum, var, coefficient, oldVarUpper)
-    handleVarUpper(self, sum, coefficient, oldVarUpper, -1)
-    handleVarUpper(self, sum, coefficient, self.varUpper[var], 1)
+    if coefficient > 0 then
+        local numInfVec, sumVec = self.numInfSumUpperOrig, self.sumUpperOrig
+        updateAt(numInfVec, sumVec, sum, -1, oldVarUpper, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, self.varUpper[var], coefficient)
+    else
+        local numInfVec, sumVec = self.numInfSumLowerOrig, self.sumLowerOrig
+        updateAt(numInfVec, sumVec, sum, -1, oldVarUpper, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, self.varUpper[var], coefficient)
+    end
     updatedImplVarUpperFrom(self, sum, var, coefficient, oldVarUpper, self.implVarUpper[var],
         self.implVarUpperSource[var])
 end
 
+-- handleVarLower(sum, coefficient, oldVarLower, -1), then (varLower[var], 1)
 function HighsLinearSumBounds:updatedVarLower(sum, var, coefficient, oldVarLower)
-    handleVarLower(self, sum, coefficient, oldVarLower, -1)
-    handleVarLower(self, sum, coefficient, self.varLower[var], 1)
+    if coefficient > 0 then
+        local numInfVec, sumVec = self.numInfSumLowerOrig, self.sumLowerOrig
+        updateAt(numInfVec, sumVec, sum, -1, oldVarLower, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, self.varLower[var], coefficient)
+    else
+        local numInfVec, sumVec = self.numInfSumUpperOrig, self.sumUpperOrig
+        updateAt(numInfVec, sumVec, sum, -1, oldVarLower, coefficient)
+        updateAt(numInfVec, sumVec, sum, 1, self.varLower[var], coefficient)
+    end
     updatedImplVarLowerFrom(self, sum, var, coefficient, oldVarLower, self.implVarLower[var],
         self.implVarLowerSource[var])
 end
@@ -325,12 +398,17 @@ function HighsLinearSumBounds:getResidualSumLower(sum, var, coefficient, boundVa
     local numInfs = self.numInfSumLower[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
-        if boundVarCoefficient > 0 then oldBoundVarBound = self:getImplVarLower(sum, boundVar)
-        else oldBoundVarBound = self:getImplVarUpper(sum, boundVar) end
+        if boundVarCoefficient > 0 then oldBoundVarBound = implLowerAt(self, sum, boundVar)
+        else oldBoundVarBound = implUpperAt(self, sum, boundVar) end
     end
-    numInfs, hi, lo = residualPair(numInfs, hi, lo,
-        (coefficient > 0 and self:getImplVarLower(sum, var) or self:getImplVarUpper(sum, var)),
-        coefficient, boundVar, boundVarCoefficient, oldBoundVarBound, boundVarValue)
+    local varBound
+    if coefficient > 0 then varBound = implLowerAt(self, sum, var) else varBound = implUpperAt(self, sum, var) end
+    if boundVar == -1 then -- (residual without a boundVar is the one update)
+        numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, varBound, coefficient)
+    else
+        numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+            oldBoundVarBound, boundVarValue)
+    end
     if numInfs == 0 then return hi + lo end
     return -kHighsInf
 end
@@ -344,12 +422,17 @@ function HighsLinearSumBounds:getResidualSumUpper(sum, var, coefficient, boundVa
     local numInfs = self.numInfSumUpper[sum]
     local oldBoundVarBound = kHighsInf
     if boundVar ~= -1 then
-        if boundVarCoefficient < 0 then oldBoundVarBound = self:getImplVarLower(sum, boundVar)
-        else oldBoundVarBound = self:getImplVarUpper(sum, boundVar) end
+        if boundVarCoefficient < 0 then oldBoundVarBound = implLowerAt(self, sum, boundVar)
+        else oldBoundVarBound = implUpperAt(self, sum, boundVar) end
     end
-    numInfs, hi, lo = residualPair(numInfs, hi, lo,
-        (coefficient < 0 and self:getImplVarLower(sum, var) or self:getImplVarUpper(sum, var)),
-        coefficient, boundVar, boundVarCoefficient, oldBoundVarBound, boundVarValue)
+    local varBound
+    if coefficient < 0 then varBound = implLowerAt(self, sum, var) else varBound = implUpperAt(self, sum, var) end
+    if boundVar == -1 then -- (residual without a boundVar is the one update)
+        numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, varBound, coefficient)
+    else
+        numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+            oldBoundVarBound, boundVarValue)
+    end
     if numInfs == 0 then return hi + lo end
     return kHighsInf
 end
@@ -370,8 +453,12 @@ function HighsLinearSumBounds:getResidualSumLowerOrig(sum, var, coefficient, bou
     end
     local varBound
     if coefficient > 0 then varBound = varLower[var] else varBound = varUpper[var] end
-    numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
-        oldBoundVarBound, boundVarValue)
+    if boundVar == -1 then -- (residual without a boundVar is the one update)
+        numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, varBound, coefficient)
+    else
+        numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+            oldBoundVarBound, boundVarValue)
+    end
     if numInfs == 0 then return hi + lo end
     return -kHighsInf
 end
@@ -392,8 +479,12 @@ function HighsLinearSumBounds:getResidualSumUpperOrig(sum, var, coefficient, bou
     end
     local varBound
     if coefficient < 0 then varBound = varLower[var] else varBound = varUpper[var] end
-    numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
-        oldBoundVarBound, boundVarValue)
+    if boundVar == -1 then -- (residual without a boundVar is the one update)
+        numInfs, hi, lo = updatePair(numInfs, hi, lo, -1, varBound, coefficient)
+    else
+        numInfs, hi, lo = residualPair(numInfs, hi, lo, varBound, coefficient, boundVar, boundVarCoefficient,
+            oldBoundVarBound, boundVarValue)
+    end
     if numInfs == 0 then return hi + lo end
     return kHighsInf
 end

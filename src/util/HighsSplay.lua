@@ -27,10 +27,10 @@ local function highs_splay(key, root, left, right, keys)
     if root == -1 then return -1 end
 
     -- HighsInt Nleft = -1, Nright = -1; HighsInt* lright = &Nright; HighsInt* rleft = &Nleft;
-    -- a pointer is a table and a key into it
-    local N = { Nleft = -1, Nright = -1 }
-    local lrightT, lrightK = N, "Nright"
-    local rleftT, rleftK = N, "Nleft"
+    -- a pointer is the node whose link it points to: lright is &get_right(lrightNode),
+    -- rleft is &get_left(rleftNode), and -1 stands for &Nright and &Nleft (no node is -1)
+    local Nleft, Nright = -1, -1
+    local lrightNode, rleftNode = -1, -1
 
     while true do
         if key < keys[root] then
@@ -44,8 +44,9 @@ local function highs_splay(key, root, left, right, keys)
                 if left[root] == -1 then break end
             end
 
-            rleftT[rleftK] = root
-            rleftT, rleftK = left, root
+            -- *rleft = root; rleft = &get_left(root);
+            if rleftNode == -1 then Nleft = root else left[rleftNode] = root end
+            rleftNode = root
             root = left[root]
         elseif key > keys[root] then
             local r = right[root]
@@ -58,18 +59,20 @@ local function highs_splay(key, root, left, right, keys)
                 if right[root] == -1 then break end
             end
 
-            lrightT[lrightK] = root
-            lrightT, lrightK = right, root
+            -- *lright = root; lright = &get_right(root);
+            if lrightNode == -1 then Nright = root else right[lrightNode] = root end
+            lrightNode = root
             root = right[root]
         else
             break
         end
     end
 
-    lrightT[lrightK] = left[root]
-    rleftT[rleftK] = right[root]
-    left[root] = N.Nright
-    right[root] = N.Nleft
+    -- *lright = get_left(root); *rleft = get_right(root);
+    if lrightNode == -1 then Nright = left[root] else right[lrightNode] = left[root] end
+    if rleftNode == -1 then Nleft = right[root] else left[rleftNode] = right[root] end
+    left[root] = Nright
+    right[root] = Nleft
 
     return root
 end

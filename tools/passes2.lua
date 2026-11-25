@@ -1216,6 +1216,7 @@ end
 local XI_MAX = 12
 local XI_CHAIN = 3
 local XI_DEPTH = 2
+local XI_PROFILE, XI_HOT = nil, 10000 -- (xprofile=, xhot=: see P2.setup)
 local XI = nil -- the whole-program facts (P2.prepare)
 
 -- cmath (with xinline: --passes2=xinline,cmath,...): math.abs(x), math.floor(x)
@@ -1654,14 +1655,29 @@ local function xinlineFile(ast, path, ctx, report)
         return cmathCache[key]
     end
 
-    -- the candidates for a call node
+    local candsOf0
+    -- the candidates for a call node (with a profile: the hot ones, hottest first)
     local function candsOf(e)
+        local list, form = candsOf0(e)
+        if not list or not XI_PROFILE or list[1].kind == "cmath" then return list, form end
+        local hot = {}
+        for _, c in ipairs(list) do
+            local n = XI_PROFILE[c.path .. ":" .. tostring(c.fn.l)] or 0
+            if n >= XI_HOT then hot[#hot + 1] = { c = c, n = n } end
+        end
+        if #hot == 0 then return nil end
+        table.sort(hot, function(a, b) return a.n > b.n end)
+        local out = {}
+        for i, h in ipairs(hot) do if i <= XI_CHAIN then out[i] = h.c end end
+        return out, form
+    end
+    candsOf0 = function(e)
         if e.k == "Method" and e.form == "paren" then
             local list = {}
             local mine = myByName[e.name]
             if mine then list[#list + 1] = mine end
             for _, c in ipairs(XI.byName[e.name] or {}) do
-                if c.path ~= path and c.cross and #list < XI_CHAIN then list[#list + 1] = c end
+                if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
             end
             if #list > 0 then return list, "method" end
         elseif e.k == "Call" and e.form == "paren" and e.f.k == "Index" and e.f.dot and e.f.obj.k == "Name" and e.f.obj.decl then
@@ -1669,7 +1685,7 @@ local function xinlineFile(ast, path, ctx, report)
             local mine = myByName[e.f.key.name]
             if mine then list[#list + 1] = mine end
             for _, c in ipairs(XI.byName[e.f.key.name] or {}) do
-                if c.path ~= path and c.cross and #list < XI_CHAIN then list[#list + 1] = c end
+                if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
             end
             if #list > 0 then return list, "call" end
         elseif e.k == "Call" and e.form == "paren" and e.f.k == "Name" and e.f.decl and localCands[e.f.decl] then
@@ -1703,7 +1719,7 @@ local function xinlineFile(ast, path, ctx, report)
                 local mine = myByName[m]
                 if mine then list[#list + 1] = mine end
                 for _, c in ipairs(XI.byName[m] or {}) do
-                    if c.path ~= path and c.cross and #list < XI_CHAIN then list[#list + 1] = c end
+                    if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
                 end
                 if #list > 0 then return list, "call" end
             end
@@ -2477,6 +2493,21 @@ function P2.setup(list, ctx)
             if key == "xmax" then XI_MAX = tonumber(v)
             elseif key == "xdepth" then XI_DEPTH = tonumber(v)
             elseif key == "xchain" then XI_CHAIN = tonumber(v)
+            elseif key == "xhot" then XI_HOT = tonumber(v)
+            elseif w:match("^xprofile=") then
+                -- dumps of tools/gamecost.lua (a+b+c): only functions called at
+                -- least XI_HOT times in them are inlined, the most called first
+                XI_PROFILE = {}
+                for p in w:sub(10):gmatch("[^+]+") do
+                    for line in io.lines(p) do
+                        local src, ln, n = line:match("^L @(%S-):(%d+) (%d+)")
+                        if src then
+                            local rel = src:match("(src/.*)$") or src:match("([^/]+%.lua)$") or src
+                            local k = rel .. ":" .. ln
+                            XI_PROFILE[k] = (XI_PROFILE[k] or 0) + tonumber(n)
+                        end
+                    end
+                end
             else on[w] = true end
         end
     end

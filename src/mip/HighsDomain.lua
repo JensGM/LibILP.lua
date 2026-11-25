@@ -4019,41 +4019,52 @@ end
 -- vals is changed in place; returns the new rhs
 function HighsDomain:tightenCoefficients(inds, vals, len, rhs)
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
-    local maxactivity = CD(0)
+    -- the HighsCDouble locals maxactivity, maxabscoef, upper and delta are
+    -- held as pairs (tuning 2's pair forms of the same operators; rhs is a
+    -- double): maxactivity = CD(0)
+    local ahi, alo = 0.0, 0.0
 
     for i = 0, len - 1 do
         if vals[i] > 0 then
             if col_upper_[inds[i]] == kHighsInf then return rhs end
 
-            maxactivity:add(CD(col_upper_[inds[i]]) * vals[i])
+            -- maxactivity:add(CD(col_upper_[inds[i]]) * vals[i])
+            local phi, plo = pairTimesNum(col_upper_[inds[i]], 0.0, vals[i])
+            ahi, alo = pairAdd(ahi, alo, phi, plo)
         else
             if col_lower_[inds[i]] == -kHighsInf then return rhs end
 
-            maxactivity:add(CD(col_lower_[inds[i]]) * vals[i])
+            local phi, plo = pairTimesNum(col_lower_[inds[i]], 0.0, vals[i])
+            ahi, alo = pairAdd(ahi, alo, phi, plo)
         end
     end
 
-    local maxabscoef = maxactivity - rhs
-    if maxabscoef:gt(self:feastol()) then
-        local upper = CD(rhs)
+    -- maxabscoef = maxactivity - rhs
+    local mhi, mlo = pairMinusNum(ahi, alo, rhs)
+    if mhi + mlo > self:feastol() then
+        local uhi, ulo = rhs, 0.0 -- upper = CD(rhs)
         local tightened = 0
         for i = 0, len - 1 do
             if not self.mipsolver:isColContinuous(inds[i]) then
-                if maxabscoef:lt(vals[i]) then
-                    local delta = vals[i] - maxabscoef
-                    upper:sub(delta * col_upper_[inds[i]])
-                    vals[i] = maxabscoef:double()
+                if mhi + mlo < vals[i] then -- maxabscoef:lt(vals[i])
+                    -- delta = vals[i] - maxabscoef; upper:sub(delta * col_upper_[inds[i]])
+                    local dhi, dlo = pairNumMinus(vals[i], mhi, mlo)
+                    dhi, dlo = pairTimesNum(dhi, dlo, col_upper_[inds[i]])
+                    uhi, ulo = pairSub(uhi, ulo, dhi, dlo)
+                    vals[i] = mhi + mlo
                     tightened = tightened + 1
-                elseif (-maxabscoef):gt(vals[i]) then
-                    local delta = -vals[i] - maxabscoef
-                    upper:add(delta * col_lower_[inds[i]])
-                    vals[i] = -maxabscoef:double()
+                elseif -mhi + -mlo > vals[i] then -- (-maxabscoef):gt(vals[i])
+                    -- delta = -vals[i] - maxabscoef; upper:add(delta * col_lower_[inds[i]])
+                    local dhi, dlo = pairNumMinus(-vals[i], mhi, mlo)
+                    dhi, dlo = pairTimesNum(dhi, dlo, col_lower_[inds[i]])
+                    uhi, ulo = pairAdd(uhi, ulo, dhi, dlo)
+                    vals[i] = -(mhi + mlo)
                     tightened = tightened + 1
                 end
             end
         end
 
-        if tightened ~= 0 then rhs = upper:double() end
+        if tightened ~= 0 then rhs = uhi + ulo end
     end
     return rhs
 end

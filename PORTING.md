@@ -547,6 +547,20 @@ source.
      on, and `x:add(x)` keeps the method form, because it reads `x.lo`
      after changing it.
    - Time on planner_1: 10.5 s to 5.6 s.
+3. **HighsDomain: fewer allocations and repeated reads.**
+   - What changed:
+     - Propagation reuses its per-row tables of changed bounds; every entry
+       is written before it is read.
+     - The redundancy checks build a RowSide only when they store it.
+     - The cut-mark test works on pairs.
+     - Member reads that a loop never writes are read once before it.
+   - Why it is equivalent: nothing a later step reads is different.
+     `feastol()` is still called, once per call where the C++ calls it
+     once, so an override is honoured.
+   - Left out: a direct read of `integrality_` in place of
+     `variableType()`. `TestCliqueCutOracle` overrides that method, so the
+     rewrite would have changed behaviour.
+   - Time: within noise on these models.
 
 ## Listed differences from HiGHS
 

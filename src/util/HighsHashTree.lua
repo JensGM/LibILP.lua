@@ -991,9 +991,10 @@ local function for_each_recurse(node, f)
     return nil
 end
 
+-- (root, nil for an empty tree, is left out of the constructor: a field
+-- given as nil there still takes a slot, and most trees stay empty)
 function HighsHashTree.new(functions)
-    local self = setmetatable({ root = nil, hash_ = HighsHashHelpers.hash, equal_ = HighsHashHelpers.equal },
-        HighsHashTree)
+    local self = setmetatable({ hash_ = HighsHashHelpers.hash, equal_ = HighsHashHelpers.equal }, HighsHashTree)
     if functions then
         self.hash_ = functions.hash or self.hash_
         self.equal_ = functions.equal or self.equal_

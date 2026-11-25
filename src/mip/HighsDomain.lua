@@ -2211,7 +2211,8 @@ local function adjustedUbPair(self, col, bhi, blo)
             z = s - floor_x
             bound = s + ((floor_x - (s - z)) + (f - z))
         end
-        accept = bound < col_upper_[col] and col_upper_[col] - bound > 1000.0 * self:feastol() * math_abs(bound)
+        -- (ft is self:feastol(), read above: nothing changes it in between)
+        accept = bound < col_upper_[col] and col_upper_[col] - bound > 1000.0 * ft * math_abs(bound)
     else
         -- With an infinite bound (or boundVal) C++'s HighsCDouble difference
         -- is a NaN or an infinity and `<= epsilon` is false; that case is
@@ -2258,7 +2259,8 @@ local function adjustedLbPair(self, col, bhi, blo)
     if self.mipsolver:isColIntegral(col) then
         -- HighsCDouble.ceil(boundVal - self:feastol()):double()
         -- written out: pairMinusNum(bhi, blo, feastol), then pairCeil
-        local nft = -self:feastol()
+        local ft = self:feastol()
+        local nft = -ft
         local x = bhi + nft
         local z = x - bhi
         local xhi, xlo = x, ((bhi - (x - z)) + (nft - z)) + blo
@@ -2275,7 +2277,8 @@ local function adjustedLbPair(self, col, bhi, blo)
             z = s - ceil_x
             bound = s + ((ceil_x - (s - z)) + (f - z))
         end
-        accept = bound > col_lower_[col] and bound - col_lower_[col] > 1000.0 * self:feastol() * math_abs(bound)
+        -- (ft is self:feastol(), read above)
+        accept = bound > col_lower_[col] and bound - col_lower_[col] > 1000.0 * ft * math_abs(bound)
     else
         -- (an infinite bound: as in adjustedUb, decided without a NaN)
         -- (H.isfinite(col_upper_[col]) and H.isfinite(boundVal:double()) and
@@ -3364,10 +3367,13 @@ changeBoundOwned = function(self, boundchg, reason)
     local mipsolver = self.mipsolver
     local column = boundchg.column
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
+    -- mipsolver:isColIntegral(column), asked here and again by isBinary
+    -- below: the column's type does not change in between, so asked once
+    local integral = mipsolver:isColIntegral(column)
 
     local prevPos
     if boundchg.boundtype == kLower then
-        if mipsolver:isColIntegral(column) then boundchg.boundval = math_ceil(boundchg.boundval - self:feastol()) end
+        if integral then boundchg.boundval = math_ceil(boundchg.boundval - self:feastol()) end
         if boundchg.boundval <= col_lower_[column] then
             if reason.type ~= kBranching then return end
             boundchg.boundval = col_lower_[column]
@@ -3389,7 +3395,7 @@ changeBoundOwned = function(self, boundchg, reason)
         prevPos = self.colLowerPos_[column]
         self.colLowerPos_[column] = self.domchgstack_.n
     else
-        if mipsolver:isColIntegral(column) then boundchg.boundval = math_floor(boundchg.boundval + self:feastol()) end
+        if integral then boundchg.boundval = math_floor(boundchg.boundval + self:feastol()) end
         if boundchg.boundval >= col_upper_[column] then
             if reason.type ~= kBranching then return end
             boundchg.boundval = col_upper_[column]
@@ -3417,8 +3423,8 @@ changeBoundOwned = function(self, boundchg, reason)
     local domchgstack_ = self.domchgstack_
     if reason.type == kBranching then vecPush(self.branchPos_, domchgstack_.n) end
 
-    -- self:isBinary(column), written out
-    local binary = mipsolver:isColIntegral(column) and col_lower_[column] == 0.0 and col_upper_[column] == 1.0
+    -- self:isBinary(column), written out (with the answer of isColIntegral above)
+    local binary = integral and col_lower_[column] == 0.0 and col_upper_[column] == 1.0
 
     local oldbound = doChangeBoundFields(self, boundchg.boundtype, column, boundchg.boundval)
 

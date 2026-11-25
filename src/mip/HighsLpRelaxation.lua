@@ -45,6 +45,8 @@ local HighsHashTable = H.HighsHashTable
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
+-- (std::numeric_limits<double>::min)(), as in HighsSparseVectorSum
+local kDoubleMin = 2.2250738585072014e-308
 local math_abs, math_max, math_floor, math_ceil = math.abs, math.max, math.floor, math.ceil
 local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable, getmetatable, rawequal, type = setmetatable, getmetatable, rawequal, type
@@ -531,13 +533,33 @@ function HighsLpRelaxation:computeBasicDegenerateDuals(threshold, localdom, glob
             if degenerateColDual < threshold then break end
 
             row_ap:clear()
+            -- row_ap:add(inds[off + j], row_ep.array[iRow] * vals[off + j]) written out
+            -- (HighsSparseVectorSum.add with a number value: entry:add(value) is
+            -- pairAddNum, entry:set(value) is value, 0.0)
+            local apValues, apNonzeroinds = row_ap.values, row_ap.nonzeroinds
             for i = 0, row_ep.count - 1 do
                 if i % 32 == 31 then H.tick() end -- (the port's yield point)
                 local iRow = row_ep.index[i]
 
                 local len, inds, vals, off = self:getRow(iRow)
 
-                for j = 0, len - 1 do row_ap:add(inds[off + j], row_ep.array[iRow] * vals[off + j]) end
+                for j = 0, len - 1 do
+                    local index = inds[off + j]
+                    local value = row_ep.array[iRow] * vals[off + j]
+                    local entry = apValues[index]
+                    local hi, lo = entry.hi, entry.lo
+                    if hi + lo ~= 0.0 then
+                        local x = value + hi
+                        local z = x - value
+                        hi, lo = x, lo + ((value - (x - z)) + (hi - z))
+                    else
+                        hi, lo = value, 0.0
+                        apNonzeroinds[apNonzeroinds.n] = index
+                        apNonzeroinds.n = apNonzeroinds.n + 1
+                    end
+                    if hi + lo == 0.0 then hi, lo = kDoubleMin, 0.0 end
+                    entry.hi, entry.lo = hi, lo
+                end
             end
 
             local eps = mipdata.epsilon

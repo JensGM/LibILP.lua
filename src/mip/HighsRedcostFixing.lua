@@ -42,10 +42,12 @@ end
 local function mm_new() return { n = 0 } end
 
 -- first position whose key is not less than key
+-- (mid is lo + floor((hi - lo) / 2), with the floor of the whole number d written d - d % 2)
 local function mm_lower_bound(m, key)
     local lo, hi = 0, m.n
     while lo < hi do
-        local mid = lo + math_floor((hi - lo) / 2)
+        local d = hi - lo
+        local mid = lo + (d - d % 2) / 2
         if m[mid].first < key then lo = mid + 1 else hi = mid end
     end
     return lo
@@ -55,7 +57,8 @@ end
 local function mm_upper_bound(m, key)
     local lo, hi = 0, m.n
     while lo < hi do
-        local mid = lo + math_floor((hi - lo) / 2)
+        local d = hi - lo
+        local mid = lo + (d - d % 2) / 2
         if key < m[mid].first then hi = mid else lo = mid + 1 end
     end
     return lo
@@ -90,8 +93,6 @@ local function mm_erase_range(m, first, last)
     for i = n - count, n - 1 do m[i] = nil end
     m.n = n - count
 end
-
-local function mm_erase(m, pos) mm_erase_range(m, pos, pos + 1) end
 
 local function mm_clear(m)
     for i = 0, m.n - 1 do m[i] = nil end
@@ -342,6 +343,15 @@ function HighsRedcostFixing:addRootRedcost(mipsolver, lpredcost, lpobjective)
     local maxBound = stdmin(kHighsIInf, H.kHighsInvMacheps)
 
     -- lambda for finding lurking bounds
+    --
+    -- The order of the stored bounds: in each of lurkingColUpper[col] (filled with
+    -- direction 1) and lurkingColLower[col] (direction -1), direction * second
+    -- increases strictly from one entry to the next. It holds for an empty map and
+    -- for the one entry left by the infinite case. propagateRootRedcost only erases
+    -- a first part. Here an entry (c, b) is stored only if every entry from pos on
+    -- has direction * second >= direction * (b + step) > direction * b (step has
+    -- the sign of direction), and every entry before it with direction * second >=
+    -- direction * b is then erased. So the order holds after every change.
     local function findLurkingBounds(col, direction, inputBound, inputOtherBound, lpObjective, redCost, maxNumSteps,
                                      maxNumStepsExp, lurkingBounds, otherLurkingBounds)
         -- bounds whose absolute value is at least maxBound cannot be handled
@@ -378,26 +388,22 @@ function HighsRedcostFixing:addRootRedcost(mipsolver, lpredcost, lpobjective)
             local requiredCutoffBound = fracBound * redCost + lpObjective
             if not (requiredCutoffBound < mipdata.lower_bound + mipdata.feastol) then
                 -- check if we already have a better lurking bound stored
-                local useful = true
+                -- (the C++ tests every entry from pos on and stops at the first that fails;
+                -- by the order of the stored bounds, see below, the entry at pos decides)
                 local pos = mm_lower_bound(lurkingBounds, requiredCutoffBound)
-                for it = pos, lurkingBounds.n - 1 do
-                    useful = direction * lurkingBounds[it].second >= direction * (lurkingBound + step)
-                    if not useful then break end
-                end
+                local useful = pos == lurkingBounds.n or
+                    direction * lurkingBounds[pos].second >= direction * (lurkingBound + step)
                 if useful then
                     -- we have no better lurking bound stored; store this lurking bound
                     -- and check if it dominates one that is already stored
                     local it = mm_emplace_hint(lurkingBounds, pos, requiredCutoffBound, lurkingBound)
 
-                    local i = 0
-                    while i ~= it do
-                        if direction * lurkingBounds[i].second >= direction * lurkingBound then
-                            mm_erase(lurkingBounds, i)
-                            it = it - 1
-                        else
-                            i = i + 1
-                        end
-                    end
+                    -- (the C++ erases, from begin() to it, every entry whose bound is at
+                    -- least lurkingBound in direction; by the order of the stored bounds
+                    -- these entries are the last ones before it, erased here at once)
+                    local i = it
+                    while i > 0 and direction * lurkingBounds[i - 1].second >= direction * lurkingBound do i = i - 1 end
+                    mm_erase_range(lurkingBounds, i, it)
                 end
             end
             lurkingBound = lurkingBound + step

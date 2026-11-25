@@ -3191,24 +3191,53 @@ function HighsDomain:markPropagate(row)
         local mipsolver = self.mipsolver
         -- not redundant and (activitymaxinf_ == 1 or (activitymax_ - rowLower):le(capacityThreshold_)),
         -- the difference on pairs
+        -- (isRowLowerRedundant and isRowUpperRedundant written out; each side's
+        -- mipsolver:rowLower/rowUpper(row) and self:feastol() read once, as
+        -- nothing here changes them)
+        local feastol = self:feastol()
         local proplower = false
-        if not self:isRowLowerRedundant(row) then
+        local rowLower = mipsolver:rowLower(row)
+        -- self:isRowLowerRedundant(row)
+        local redundant
+        if rowLower == -kHighsInf then
+            redundant = true
+        elseif self.activitymininf_[row] ~= 0 then
+            redundant = false
+        else
+            -- (rowLower - activitymin_[row]):le(feastol)
+            local act = self.activitymin_[row]
+            local hi, lo = pairNumMinus(rowLower, act.hi, act.lo)
+            redundant = hi + lo <= feastol
+        end
+        if not redundant then
             if self.activitymaxinf_[row] == 1 then
                 proplower = true
             else
                 local act = self.activitymax_[row]
-                local hi, lo = pairMinusNum(act.hi, act.lo, mipsolver:rowLower(row))
+                local hi, lo = pairMinusNum(act.hi, act.lo, rowLower)
                 proplower = hi + lo <= self.capacityThreshold_[row]
             end
         end
         -- not redundant and (activitymininf_ == 1 or (rowUpper - activitymin_):le(capacityThreshold_))
         local propupper = false
-        if not self:isRowUpperRedundant(row) then
+        local rowUpper = mipsolver:rowUpper(row)
+        -- self:isRowUpperRedundant(row)
+        if rowUpper == kHighsInf then
+            redundant = true
+        elseif self.activitymaxinf_[row] ~= 0 then
+            redundant = false
+        else
+            -- (activitymax_[row] - rowUpper):le(feastol)
+            local act = self.activitymax_[row]
+            local hi, lo = pairMinusNum(act.hi, act.lo, rowUpper)
+            redundant = hi + lo <= feastol
+        end
+        if not redundant then
             if self.activitymininf_[row] == 1 then
                 propupper = true
             else
                 local act = self.activitymin_[row]
-                local hi, lo = pairNumMinus(mipsolver:rowUpper(row), act.hi, act.lo)
+                local hi, lo = pairNumMinus(rowUpper, act.hi, act.lo)
                 propupper = hi + lo <= self.capacityThreshold_[row]
             end
         end

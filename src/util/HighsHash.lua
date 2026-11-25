@@ -513,6 +513,32 @@ local function addAndReduceM61(hhi, hlo, xhi, xlo)
     return hhi, hlo
 end
 
+-- The power of the random constant that sparse_combine and
+-- sparse_inverse_combine take for an index (c[index % 64] restricted to 61
+-- bits, raised by modexp_M61 to (index >> 6) + 1) depends on the index alone.
+-- For speed in Lua it is kept once computed, for the indices 0 ..
+-- POWER_MEMO_CAP - 1 (a plain array each for hi and lo, at most 2 x 32768
+-- numbers, filled as indices come); any other index is computed every time.
+-- A solve hashes the same rows and columns over and over (97 to 99 % of the
+-- calls on the planner models and the in-game benchmark's model).
+local POWER_MEMO_CAP = 32768
+local powerHi, powerLo = {}, {}
+local function indexPower(index)
+    -- (the NaN test is H.isnan's, made before the range test)
+    if not (index ~= index or (index == 0 and index == 1)) and index >= 0 and index < POWER_MEMO_CAP
+        and index % 1 == 0 then
+        local thi = powerHi[index]
+        if thi ~= nil then return thi, powerLo[index] end
+        local i = index % 64
+        local tlo
+        thi, tlo = modexp_M61(chi[i] % TWO29, clo[i], (index - i) / 64 + 1)
+        powerHi[index], powerLo[index] = thi, tlo
+        return thi, tlo
+    end
+    local i = index % 64
+    return modexp_M61(chi[i] % TWO29, clo[i], (index - index % 64) / 64 + 1)
+end
+
 -- static void sparse_combine(u64& hash, HighsInt index, u64 value): the hash
 -- is passed in and returned as two numbers. Called without a value, it is the
 -- overload that is not taking a value and saves one multiplication call
@@ -536,15 +562,31 @@ function HighsHashHelpers.sparse_combine(hash_hi, hash_lo, index, value_hi, valu
     -- make sure that the constant has at most 61 bits, as otherwise the modulo
     -- algorithm for multiplication mod M61 might not work properly due to
     -- overflow
-    local i = index % 64
-    local ahi, alo = chi[i] % TWO29, clo[i]
-    -- static_cast<u64>(index) >> 6 (index is not negative)
-    local degree = (index - index % 64) / 64 + 1
-
-    local thi, tlo = modexp_M61(ahi, alo, degree)
+    -- i = index % 64; a = c[i] & M61; degree = static_cast<u64>(index) >> 6 + 1
+    -- (index is not negative); t = modexp_M61(a, degree)
+    local thi, tlo = indexPower(index)
     if value_hi ~= nil then
         -- make sure input value is never zero and at most 61bits are used
         -- value = ((value << 1) & M61()) | 1;
+        local vhi, vlo = shl64(value_hi, value_lo, 1)
+        vhi = vhi % TWO29
+        vlo = vlo + 1 -- the low bit is zero after the shift
+        thi, tlo = multiply_modM61(vhi, vlo, thi, tlo)
+    end
+    return addAndReduceM61(hash_hi, hash_lo, thi, tlo)
+end
+
+-- sparse_combine in two halves, for a caller that combines many values with
+-- the same index: sparse_power(index) returns the power t (hi, lo) for the
+-- index (kept, as above), sparse_combine_power(hash_hi, hash_lo, thi, tlo,
+-- value_hi, value_lo) the rest of sparse_combine with that t. Together they
+-- compute what sparse_combine(hash_hi, hash_lo, index, value_hi, value_lo)
+-- computes, the same operations in the same order (value_hi nil: the
+-- overload without a value).
+HighsHashHelpers.sparse_power = indexPower
+
+function HighsHashHelpers.sparse_combine_power(hash_hi, hash_lo, thi, tlo, value_hi, value_lo)
+    if value_hi ~= nil then
         local vhi, vlo = shl64(value_hi, value_lo, 1)
         vhi = vhi % TWO29
         vlo = vlo + 1 -- the low bit is zero after the shift
@@ -561,11 +603,8 @@ function HighsHashHelpers.sparse_inverse_combine(hash_hi, hash_lo, index, value_
     -- very useful routine for symmetry detection. During partition refinement
     -- the hashes do not need to be recomputed but can be updated with this
     -- procedure.
-    local i = index % 64
-    local ahi, alo = chi[i] % TWO29, clo[i]
-    local degree = (index - index % 64) / 64 + 1
-
-    local thi, tlo = modexp_M61(ahi, alo, degree)
+    -- t = modexp_M61(c[index % 64] & M61, (index >> 6) + 1), as in sparse_combine
+    local thi, tlo = indexPower(index)
     if value_hi ~= nil then
         -- make sure input value is never zero and at most 61bits are used
         local vhi, vlo = shl64(value_hi, value_lo, 1)
@@ -741,8 +780,7 @@ local Y0D0 = Y0HI % TWO16
 local Y0D1 = (Y0HI - Y0D0) / TWO16
 local X1LO, X1HI, X0LO, X0HI = clo[2], chi[2], clo[0], chi[0]
 
-local function hash_int(val)
-    local v = val % TWO32
+local function hashIntOf(v) -- v = val % 2^32
     -- hi, lo = pair_hash(1, v, 0)
     local xlo = v + X1LO
     local xhi = X1HI
@@ -787,6 +825,28 @@ local function hash_int(val)
     m2 = (a0 * Y0D0 + ((a1 * Y0D0 + a0 * Y0D1) % TWO16) * TWO16) % TWO32
     local hi0 = (hi + m1 + m2) % TWO32
     return hi1, bxor(lo1, hi0) % TWO32
+end
+
+-- The hash of an integer key is kept once computed, for keys 0 ..
+-- HASH_MEMO_CAP - 1 (after the C++'s conversion to 32 bits; a plain array
+-- each for hi and lo, at most 2 x 32768 numbers): the keys of the hash trees
+-- and tables are row, column and clique indices, hashed again on every
+-- lookup (97 to 99 % of the calls repeat a key on the planner models and the
+-- in-game benchmark's model). Any other key is hashed every time.
+local HASH_MEMO_CAP = 32768
+local hashHi, hashLo = {}, {}
+local function hash_int(val)
+    local v = val % TWO32
+    -- (the NaN test is H.isnan's, made before the range test)
+    if not (v ~= v or (v == 0 and v == 1)) and v < HASH_MEMO_CAP and v % 1 == 0 then
+        local hi = hashHi[v]
+        if hi ~= nil then return hi, hashLo[v] end
+        local lo
+        hi, lo = hashIntOf(v)
+        hashHi[v], hashLo[v] = hi, lo
+        return hi, lo
+    end
+    return hashIntOf(v)
 end
 HighsHashHelpers.hash_int = hash_int
 

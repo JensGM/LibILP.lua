@@ -96,6 +96,7 @@ local KINDS = {
     { "missing-api", "error", "library function the game does not have, unguarded" },
     { "api-arity", "error", "standard function called with arguments Lua 5.1 ignores" },
     { "format-spec", "error", "string.format conversion Lua 5.1 lacks" },
+    { "nan-test", "error", "x ~= x / x == x as a NaN test: in game every comparison with a NaN is true" },
     { "stdlib-write", "error", "writes into a standard library table shared with every addon" },
     { "global-write", "error", "writes a global (only LibILP may be written)" },
     { "global-read", "error", "reads a global that is not standard (missing local, misspelt name?)" },
@@ -1027,7 +1028,11 @@ local function parse(tk, R)
     return ok, maxLevel
 end
 
--- Token-level checks: format strings and metamethods.
+local function isSuffixTok(ty, va)
+    return ty == STR or (ty == OP and (va == "." or va == "[" or va == ":" or va == "(" or va == "{"))
+end
+
+-- Token-level checks: format strings, NaN tests, metamethods.
 local function tokenChecks(tk, report)
     local tt, tv, tl = tk.t, tk.v, tk.l
     for i = 1, tk.n do
@@ -1057,6 +1062,13 @@ local function tokenChecks(tk, report)
                 end
             end
             if METAMETHODS_51_IGNORES[tv[i]] and tv[i - 1] == "[" then report(tl[i], "metamethod", tv[i]) end
+        elseif ty == NAME and tt[i + 1] == OP and (tv[i + 1] == "~=" or tv[i + 1] == "==") and tt[i + 2] == NAME
+            and tv[i + 2] == tv[i] and not (tt[i - 1] == OP and (tv[i - 1] == "." or tv[i - 1] == ":"))
+            and not isSuffixTok(tt[i + 3], tv[i + 3])
+            -- the form that works in both worlds: x ~= x or (x == 0 and x == 1)
+            and not (tv[i + 3] == "or" and tv[i + 4] == "(" and tv[i + 5] == tv[i] and tv[i + 6] == "==") then
+            -- measured in game: every comparison with a NaN operand is true, so x ~= x is never a NaN test
+            report(tl[i], "nan-test", format("%s %s %s does not detect a NaN in game (use H.isnan)", tv[i], tv[i + 1], tv[i]))
         elseif ty == NAME and METAMETHODS_51_IGNORES[tv[i]] then
             if (tt[i - 1] == OP and tv[i - 1] == ".") or (tt[i + 1] == OP and tv[i + 1] == "=") then
                 report(tl[i], "metamethod", tv[i])
@@ -1284,6 +1296,15 @@ local function gameEnvironment(onRead, onWrite)
             for name in pairs(names) do copy[name] = source[name] end
             env[lib] = copy
         end
+    end
+    -- the game's bit library returns unsigned results (LuaJIT's are signed): tests/bit51.lua
+    -- behaves as the game's does, and plain Lua 5.1 has no bit library at all
+    local bitChunk = loadfile("tests/bit51.lua")
+    if bitChunk then
+        local holder = setmetatable({}, { __index = _G })
+        setfenv(bitChunk, holder)
+        bitChunk()
+        if type(rawget(holder, "bit")) == "table" then env.bit = rawget(holder, "bit") end
     end
     local log, atan, srep = math.log, math.atan, string.rep
     env.math.log = function(x) return log(x) end

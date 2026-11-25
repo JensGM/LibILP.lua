@@ -28,6 +28,9 @@ local H = LibILP.highs
 
 local vec, vecPush, vecClear, vecResize = H.vec, H.vecPush, H.vecClear, H.vecResize
 local HighsCDouble = H.HighsCDouble
+local pairAdd, pairAddNum, pairSubNum, pairTimesNum, pairPlusNum, pairMinusNum, pairNumMinus, pairDivNum =
+    HighsCDouble.pairAdd, HighsCDouble.pairAddNum, HighsCDouble.pairSubNum, HighsCDouble.pairTimesNum,
+    HighsCDouble.pairPlusNum, HighsCDouble.pairMinusNum, HighsCDouble.pairNumMinus, HighsCDouble.pairDivNum
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
@@ -421,23 +424,26 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     local u = vec()
     local m = vec()
 
-    local usum = HighsCDouble.new(0.0)
-    local msum = HighsCDouble.new(0.0)
+    -- (the HighsCDouble sums usum, msum as pairs; the vector entries are tables)
+    local ushi, uslo = 0.0, 0.0 -- usum = HighsCDouble.new(0.0)
+    local mshi, mslo = 0.0, 0.0 -- msum = HighsCDouble.new(0.0)
     -- set up the partial sums of the upper bounds, and the contributions
     for c = 0, coversize - 1 do
         local i = cover[c]
 
-        u[c] = HighsCDouble.new(usum)
-        m[c] = HighsCDouble.new(msum)
+        u[c] = HighsCDouble.new(ushi, uslo) -- HighsCDouble.new(usum)
+        m[c] = HighsCDouble.new(mshi, mslo) -- HighsCDouble.new(msum)
         a[c] = HighsCDouble.new(vals[i])
         local ub = upper[i]
-        usum:add(ub)
-        msum:add(ub * a[c])
+        ushi, uslo = pairAddNum(ushi, uslo, ub) -- usum:add(ub)
+        -- msum:add(ub * a[c]): ub * a[c] is times(a[c], ub)
+        local th, tl = pairTimesNum(a[c].hi, a[c].lo, ub)
+        mshi, mslo = pairAdd(mshi, mslo, th, tl)
     end
     a.n = coversize
 
-    u[coversize] = HighsCDouble.new(usum)
-    m[coversize] = HighsCDouble.new(msum)
+    u[coversize] = HighsCDouble.new(ushi, uslo)
+    m[coversize] = HighsCDouble.new(mshi, mslo)
     u.n, m.n = coversize + 1, coversize + 1
 
     -- determine which variable in the cover we want to create the MIR inequality
@@ -456,20 +462,25 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
 
         local atUpper = solval[j] >= ub - feastol
         if not (atUpper and not bestlAtUpper) then
+            -- (the HighsCDouble locals of this loop as pairs: mju is a double)
             local mju = ub * vals[j]
-            local mu = mju - lambda
+            local muhi, mulo = pairNumMinus(mju, lambda.hi, lambda.lo) -- mu = mju - lambda
 
-            if not mu:le(10 * feastol) and not (math_abs(vals[j]) < 1000 * feastol) then
-                local mudival = (mu / vals[j]):double()
+            if not (muhi + mulo <= 10 * feastol) and not (math_abs(vals[j]) < 1000 * feastol) then
+                local dhi, dlo = pairDivNum(muhi, mulo, vals[j])
+                local mudival = dhi + dlo -- (mu / vals[j]):double()
                 if not isIntegral(mudival, feastol) then
                     local eta = math_ceil(mudival)
 
-                    local ulminusetaplusone = HighsCDouble.new(ub) - eta + 1.0
-                    local cplusthreshold = ulminusetaplusone * vals[j]
+                    -- ulminusetaplusone = HighsCDouble.new(ub) - eta + 1.0
+                    local uhi, ulo = pairMinusNum(ub, 0.0, eta)
+                    uhi, ulo = pairPlusNum(uhi, ulo, 1.0)
+                    -- cplusthreshold = ulminusetaplusone * vals[j]
+                    local chi, clo = pairTimesNum(uhi, ulo, vals[j])
 
                     -- std::upper_bound(cover.begin(), cover.end(), double(cplusthreshold),
                     --                  [&](double cplusthreshold, HighsInt i) { return cplusthreshold > vals[i]; })
-                    local threshold = cplusthreshold:double()
+                    local threshold = chi + clo
                     local lo, len = 0, cover.n
                     while len > 0 do
                         local half = math_floor(len / 2)
@@ -483,10 +494,13 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
                     end
                     local cplusend = lo
 
-                    local mcplus = HighsCDouble.new(m[cplusend])
-                    if i < cplusend then mcplus:sub(mju) end
+                    local mc = m[cplusend]
+                    local mchi, mclo = mc.hi, mc.lo -- mcplus = HighsCDouble.new(m[cplusend])
+                    if i < cplusend then mchi, mclo = pairSubNum(mchi, mclo, mju) end -- mcplus:sub(mju)
 
-                    local jlVal = (mcplus + eta * vals[j]):double()
+                    -- jlVal = (mcplus + eta * vals[j]):double(), eta * vals[j] a double
+                    local jhi, jlo = pairPlusNum(mchi, mclo, eta * vals[j])
+                    local jlVal = jhi + jlo
 
                     if jlVal > bestlVal or (not atUpper and bestlAtUpper) then
                         lpos = i

@@ -581,6 +581,16 @@ source.
    - Times from here on were taken under Craftfolio's settings.
    - Time per entry: 483 ns to 355 ns.
    - Time on planner_2: 0.561 to 0.555 of the snapshot.
+6. **Cut generation's HighsCDouble temporaries held as pairs.**
+   - What changed:
+     - `transform` and `untransform` keep `tmpRhs` as two numbers.
+     - The lifted cover's partial sums and candidate tests run on pairs.
+     - `HighsSparseVectorSum.add` writes `entry:add` out.
+   - Why it is equivalent: the pair argument of tuning 2.
+     `HighsSparseVectorSum.add` keeps the method call when the value added
+     is the entry itself. That test uses `rawequal`, because `~=` between
+     two HighsCDoubles compares their values.
+   - Time on planner_2: 0.555 to 0.546 of the snapshot.
 
 ## Listed differences from HiGHS
 

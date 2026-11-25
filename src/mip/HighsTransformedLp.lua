@@ -19,6 +19,9 @@ local H = LibILP.highs
 
 local vecResize = H.vecResize
 local HighsCDouble = H.HighsCDouble
+-- (transform's and untransform's HighsCDouble tmpRhs is kept as two numbers
+-- thi, tlo: x:sub(v), x:add(v) with v a number are pairSubNum, pairAddNum)
+local pairSubNum, pairAddNum = HighsCDouble.pairSubNum, HighsCDouble.pairAddNum
 local kHighsInf = H.kHighsInf
 local math_abs, math_floor = math.abs, math.floor
 local stdmin = H.stdmin
@@ -205,7 +208,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
     local simpleLbDist, simpleUbDist = self.simpleLbDist, self.simpleUbDist
     local boundTypes = self.boundTypes
 
-    local tmpRhs = HighsCDouble.new(rhs)
+    local thi, tlo = rhs, 0.0 -- tmpRhs = HighsCDouble.new(rhs)
 
     local mip = lprelaxation:getMipSolver()
     local feastol = mip.mipdata_.feastol
@@ -241,7 +244,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
 
         local nextElement = false
         if ub - lb < mip.options_mip_.small_matrix_value then
-            tmpRhs:sub(stdmin(lb, ub) * vals[i])
+            thi, tlo = pairSubNum(thi, tlo, stdmin(lb, ub) * vals[i])
             remove(i)
             nextElement = true -- continue (without moving to the next element)
         end
@@ -376,7 +379,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 if bt == kSimpleLb then
                     if vals[i] > 0 then
                         -- relax away using lower bound
-                        tmpRhs:sub(lb * vals[i])
+                        thi, tlo = pairSubNum(thi, tlo, lb * vals[i])
                         boundTypes[col] = oldBoundType
                         remove(i)
                         nextElement = true
@@ -384,13 +387,13 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 elseif bt == kSimpleUb then
                     if vals[i] < 0 then
                         -- relax away using upper bound
-                        tmpRhs:sub(ub * vals[i])
+                        thi, tlo = pairSubNum(thi, tlo, ub * vals[i])
                         boundTypes[col] = oldBoundType
                         remove(i)
                         nextElement = true
                     end
                 elseif bt == kVariableLb then
-                    tmpRhs:sub(bestVlb[col].second.constant * vals[i])
+                    thi, tlo = pairSubNum(thi, tlo, bestVlb[col].second.constant * vals[i])
                     vectorsum:add(bestVlb[col].first, vals[i] * bestVlb[col].second.coef)
                     if vals[i] > 0 then
                         boundTypes[col] = oldBoundType
@@ -398,7 +401,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                         nextElement = true
                     end
                 elseif bt == kVariableUb then
-                    tmpRhs:sub(bestVub[col].second.constant * vals[i])
+                    thi, tlo = pairSubNum(thi, tlo, bestVub[col].second.constant * vals[i])
                     vectorsum:add(bestVub[col].first, vals[i] * bestVub[col].second.coef)
                     vals[i] = -vals[i]
                     if vals[i] > 0 then
@@ -504,11 +507,11 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
         local bt = boundTypes[col]
         if bt == kSimpleLb then
             -- shift (lower bound)
-            tmpRhs:sub(lb * vals[j])
+            thi, tlo = pairSubNum(thi, tlo, lb * vals[j])
             solval[j] = lbDist[col]
         elseif bt == kSimpleUb then
             -- complement (upper bound)
-            tmpRhs:sub(ub * vals[j])
+            thi, tlo = pairSubNum(thi, tlo, ub * vals[j])
             vals[j] = -vals[j]
             solval[j] = ubDist[col]
         elseif bt == kVariableLb then
@@ -523,7 +526,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
         if lprelaxation:isColIntegral(col) then integersPositive = integersPositive and vals[j] > 0 end
     end
 
-    rhs = tmpRhs:double()
+    rhs = (thi + tlo)
 
     if numNz == 0 and rhs >= -feastol then return false, rhs, integersPositive end
 
@@ -539,7 +542,7 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
     local bestVub, bestVlb = self.bestVub, self.bestVlb
     local boundTypes = self.boundTypes
 
-    local tmpRhs = HighsCDouble.new(rhs)
+    local thi, tlo = rhs, 0.0 -- tmpRhs = HighsCDouble.new(rhs)
     local mip = lprelaxation:getMipSolver()
     local slackOffset = mip:numCol()
 
@@ -551,20 +554,20 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
 
             local bt = boundTypes[col]
             if bt == kVariableLb then
-                tmpRhs:add(bestVlb[col].second.constant * vals[i])
+                thi, tlo = pairAddNum(thi, tlo, bestVlb[col].second.constant * vals[i])
                 vectorsum:add(bestVlb[col].first, -vals[i] * bestVlb[col].second.coef)
                 vectorsum:add(col, vals[i])
             elseif bt == kVariableUb then
-                tmpRhs:sub(bestVub[col].second.constant * vals[i])
+                thi, tlo = pairSubNum(thi, tlo, bestVub[col].second.constant * vals[i])
                 vectorsum:add(bestVub[col].first, vals[i] * bestVub[col].second.coef)
                 vectorsum:add(col, -vals[i])
             elseif bt == kSimpleLb then
                 if col < slackOffset then
-                    tmpRhs:add(vals[i] * globaldom_.col_lower_[col])
+                    thi, tlo = pairAddNum(thi, tlo, vals[i] * globaldom_.col_lower_[col])
                     vectorsum:add(col, vals[i])
                 else
                     local row = col - slackOffset
-                    tmpRhs:add(vals[i] * lprelaxation:slackLower(row, globaldom_))
+                    thi, tlo = pairAddNum(thi, tlo, vals[i] * lprelaxation:slackLower(row, globaldom_))
 
                     local rowlen, rowinds, rowvals, rowstart = lprelaxation:getRow(row)
                     rowstart = rowstart or 0
@@ -573,11 +576,11 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
                 end
             elseif bt == kSimpleUb then
                 if col < slackOffset then
-                    tmpRhs:sub(vals[i] * globaldom_.col_upper_[col])
+                    thi, tlo = pairSubNum(thi, tlo, vals[i] * globaldom_.col_upper_[col])
                     vectorsum:add(col, -vals[i])
                 else
                     local row = col - slackOffset
-                    tmpRhs:sub(vals[i] * lprelaxation:slackUpper(row, globaldom_))
+                    thi, tlo = pairSubNum(thi, tlo, vals[i] * lprelaxation:slackUpper(row, globaldom_))
                     vals[i] = -vals[i]
 
                     local rowlen, rowinds, rowvals, rowstart = lprelaxation:getRow(row)
@@ -600,7 +603,7 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
         local IsZero = function(col, val) return math_abs(val) < 0.5 end
 
         vectorsum:cleanup(IsZero)
-        rhs = round(tmpRhs:double())
+        rhs = round(thi + tlo)
     else
         local abort = false
         local termIsZero = H.termIsZero
@@ -614,13 +617,13 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
                     if globaldom_.col_lower_[col] == -kHighsInf then
                         abort = true
                     else
-                        tmpRhs:sub(val * globaldom_.col_lower_[col])
+                        thi, tlo = pairSubNum(thi, tlo, val * globaldom_.col_lower_[col])
                     end
                 else
                     if globaldom_.col_upper_[col] == kHighsInf then
                         abort = true
                     else
-                        tmpRhs:sub(val * globaldom_.col_upper_[col])
+                        thi, tlo = pairSubNum(thi, tlo, val * globaldom_.col_upper_[col])
                     end
                 end
                 return true
@@ -633,7 +636,7 @@ function HighsTransformedLp:untransform(vals, inds, rhs, integral)
             vectorsum:clear()
             return false, rhs
         end
-        rhs = tmpRhs:double()
+        rhs = (thi + tlo)
     end
 
     -- inds = vectorsum.getNonzeros(): a copy into the caller's vector

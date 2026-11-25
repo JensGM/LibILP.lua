@@ -53,6 +53,11 @@ settings and the in-game benchmark's model (`bench`). main: planner_2
    - Extra check: a differential test over 45 000 random operation
      sequences, 4.5 million checks.
    - Allocation: planner_2 3896.3 to 3884.7 MB, bench 475.9 to 474.8.
+   - **Reverted** at the end of the branch: other branches write `add` and
+     `cleanup` out in HighsLpAggregator and HighsLpRelaxation on the
+     present layout (a table per entry), and nil entries would break them.
+     To be redone after the merge, together with them (or as two number
+     arrays hi and lo, which would save the whole table per entry).
 5. **pdqsort's offset blocks reused.**
    - What changed: `partition_right_branchless` takes its two offset
      blocks from a small pool and gives them back.

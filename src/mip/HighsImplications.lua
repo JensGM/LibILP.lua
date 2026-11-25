@@ -102,16 +102,24 @@ end
 
 function VarBound:copy() return VarBound.new(self.coef, self.constant, self.origin) end
 
+-- (HighsCDouble.new(c) + m):double() written out on numbers: plus(CD(c), m) is
+-- two_sum(c, m) = x, y and lo = y + 0.0; the value is x + lo
+local function cdPlusDouble(c, m)
+    local x = c + m
+    local z = x - c
+    return x + (((c - (x - z)) + (m - z)) + 0.0)
+end
+
 function VarBound:minValue()
     local m = stdmin(self.coef, 0.0)
     if math_abs(self.constant) >= kHighsInf or math_abs(m) >= kHighsInf then return self.constant + m end
-    return (HighsCDouble.new(self.constant) + m):double()
+    return cdPlusDouble(self.constant, m)
 end
 
 function VarBound:maxValue()
     local m = stdmax(self.coef, 0.0)
     if math_abs(self.constant) >= kHighsInf or math_abs(m) >= kHighsInf then return self.constant + m end
-    return (HighsCDouble.new(self.constant) + m):double()
+    return cdPlusDouble(self.constant, m)
 end
 
 -- struct TentativeFixing

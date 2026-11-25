@@ -517,3 +517,253 @@ function HighsCDouble.max(a, b)
     if da > db then return a end
     return b
 end
+
+--------------------------------------------------------------------------
+-- The same operations on a value held as two numbers hi, lo (for callers
+-- that keep a C++ HighsCDouble local, or an element of a vector of them, in
+-- two locals instead of a table): each returns the hi, lo of the result and
+-- is the body of the method or operator it names, the same floating-point
+-- operations in the same order. v is a number where the name ends in Num,
+-- else the pair vhi, vlo. For the in-place forms (add, sub, mul, div):
+-- x:add(v) is x.hi, x.lo = pairAdd(x.hi, x.lo, v.hi, v.lo) only when v is
+-- not x itself (x:add(x) reads x.lo after changing it); mul and div read
+-- everything first and need no such care.
+--------------------------------------------------------------------------
+
+-- x:add(v), x += v
+function HighsCDouble.pairAddNum(hi, lo, v)
+    local x = v + hi
+    local z = x - v
+    return x, lo + ((v - (x - z)) + (hi - z))
+end
+
+function HighsCDouble.pairAdd(hi, lo, vhi, vlo)
+    local x = vhi + hi
+    local z = x - vhi
+    return x, (lo + ((vhi - (x - z)) + (hi - z))) + vlo
+end
+
+-- x:sub(v), x -= v
+function HighsCDouble.pairSubNum(hi, lo, v)
+    local a = -v
+    local x = a + hi
+    local z = x - a
+    return x, lo + ((a - (x - z)) + (hi - z))
+end
+
+function HighsCDouble.pairSub(hi, lo, vhi, vlo)
+    local a = -vhi
+    local x = a + hi
+    local z = x - a
+    return x, (lo + ((a - (x - z)) + (hi - z))) - vlo
+end
+
+-- x:mul(v) with v a number, and x * v, v * x (times): the same operations
+local function pairTimesNum(ahi, alo, v)
+    -- hi, lo = two_product(a.hi, v)
+    local hi = ahi * v
+    local s = factor * ahi
+    local a1 = s - (s - ahi)
+    local a2 = ahi - a1
+    s = factor * v
+    local b1 = s - (s - v)
+    local b2 = v - b1
+    local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+    -- add(a.lo * v)
+    local c = alo * v
+    local x = c + hi
+    local z = x - c
+    return x, lo + ((c - (x - z)) + (hi - z))
+end
+HighsCDouble.pairTimesNum = pairTimesNum
+HighsCDouble.pairMulNum = pairTimesNum
+
+-- x:mul(v), x *= v (adds hi * v.lo, then lo * v.hi)
+function HighsCDouble.pairMul(hi, lo, vhi, vlo)
+    local c1 = hi * vlo
+    local c2 = lo * vhi
+    local a = hi
+    hi = a * vhi
+    local s = factor * a
+    local a1 = s - (s - a)
+    local a2 = a - a1
+    s = factor * vhi
+    local b1 = s - (s - vhi)
+    local b2 = vhi - b1
+    lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+    local x = c1 + hi
+    local z = x - c1
+    lo = lo + ((c1 - (x - z)) + (hi - z))
+    hi = x
+    x = c2 + hi
+    z = x - c2
+    return x, lo + ((c2 - (x - z)) + (hi - z))
+end
+
+-- a * v (adds a.lo * v.hi, then a.hi * v.lo)
+function HighsCDouble.pairTimes(ahi, alo, vhi, vlo)
+    local hi = ahi * vhi
+    local s = factor * ahi
+    local a1 = s - (s - ahi)
+    local a2 = ahi - a1
+    s = factor * vhi
+    local b1 = s - (s - vhi)
+    local b2 = vhi - b1
+    local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+    local c = alo * vhi
+    local x = c + hi
+    local z = x - c
+    lo = lo + ((c - (x - z)) + (hi - z))
+    hi = x
+    c = ahi * vlo
+    x = c + hi
+    z = x - c
+    return x, lo + ((c - (x - z)) + (hi - z))
+end
+
+-- a + v, and v + a with v a number
+function HighsCDouble.pairPlusNum(ahi, alo, v)
+    local x = ahi + v
+    local z = x - ahi
+    return x, ((ahi - (x - z)) + (v - z)) + alo
+end
+
+function HighsCDouble.pairPlus(ahi, alo, vhi, vlo)
+    local x = ahi + vhi
+    local z = x - ahi
+    return x, ((ahi - (x - z)) + (vhi - z)) + alo + vlo
+end
+
+-- a - v
+function HighsCDouble.pairMinusNum(ahi, alo, v)
+    local b = -v
+    local x = ahi + b
+    local z = x - ahi
+    return x, ((ahi - (x - z)) + (b - z)) + alo
+end
+
+function HighsCDouble.pairMinus(ahi, alo, vhi, vlo)
+    local b = -vhi
+    local x = ahi + b
+    local z = x - ahi
+    return x, ((ahi - (x - z)) + (b - z)) + alo - vlo
+end
+
+-- a - b with a a number
+function HighsCDouble.pairNumMinus(a, bhi, blo)
+    local nhi, nlo = -bhi, -blo
+    local x = nhi + a
+    local z = x - nhi
+    return x, ((nhi - (x - z)) + (a - z)) + nlo
+end
+
+-- x:div(v) and x / v with v a number
+function HighsCDouble.pairDivNum(hi, lo, v)
+    local dhi, dlo = hi / v, lo / v
+    local th = dhi * v
+    local s = factor * dhi
+    local a1 = s - (s - dhi)
+    local a2 = dhi - a1
+    s = factor * v
+    local b1 = s - (s - v)
+    local b2 = v - b1
+    local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+    local c = dlo * v
+    local x = c + th
+    local z = x - c
+    tl = tl + ((c - (x - z)) + (th - z))
+    th = x
+    local b = -hi
+    x = th + b
+    z = x - th
+    local chi = x
+    local clo = ((th - (x - z)) + (b - z)) + tl - lo
+    chi = chi / v
+    clo = clo / v
+    b = -chi
+    x = dhi + b
+    z = x - dhi
+    return x, ((dhi - (x - z)) + (b - z)) + dlo - clo
+end
+
+-- x:div(v) and x / v; a / v with a a number is pairDiv(a, 0.0, vhi, vlo)
+function HighsCDouble.pairDiv(hi, lo, vhi, vlo)
+    local vdbl = vhi + vlo
+    local dhi, dlo = hi / vdbl, lo / vdbl
+    local th = dhi * vhi
+    local s = factor * dhi
+    local a1 = s - (s - dhi)
+    local a2 = dhi - a1
+    s = factor * vhi
+    local b1 = s - (s - vhi)
+    local b2 = vhi - b1
+    local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+    local c = dlo * vhi
+    local x = c + th
+    local z = x - c
+    tl = tl + ((c - (x - z)) + (th - z))
+    th = x
+    c = dhi * vlo
+    x = c + th
+    z = x - c
+    tl = tl + ((c - (x - z)) + (th - z))
+    th = x
+    local b = -hi
+    x = th + b
+    z = x - th
+    local chi = x
+    local clo = ((th - (x - z)) + (b - z)) + tl - lo
+    chi = chi / vdbl
+    clo = clo / vdbl
+    b = -chi
+    x = dhi + b
+    z = x - dhi
+    return x, ((dhi - (x - z)) + (b - z)) + dlo - clo
+end
+
+-- HighsCDouble.abs
+function HighsCDouble.pairAbs(hi, lo)
+    if hi + lo < 0 then return -hi, -lo end
+    return hi, lo
+end
+
+-- x:renormalize()
+function HighsCDouble.pairRenormalize(a, b)
+    local x = a + b
+    local z = x - a
+    return x, (a - (x - z)) + (b - z)
+end
+
+-- HighsCDouble.floor
+function HighsCDouble.pairFloor(xhi, xlo)
+    local dx = xhi + xlo
+    if (dx < 0 and -dx or dx) < 1 then
+        if dx == 0 or dx > 0 then return 0.0, 0.0 end
+        return -1.0, 0.0
+    end
+    local floor_x = math_floor(dx)
+    local b = -floor_x
+    local s = xhi + b
+    local z = s - xhi
+    local f = math_floor(s + (((xhi - (s - z)) + (b - z)) + xlo))
+    s = floor_x + f
+    z = s - floor_x
+    return s, (floor_x - (s - z)) + (f - z)
+end
+
+-- HighsCDouble.ceil
+function HighsCDouble.pairCeil(xhi, xlo)
+    local dx = xhi + xlo
+    if (dx < 0 and -dx or dx) < 1 then
+        if dx == 0 or dx < 0 then return 0.0, 0.0 end
+        return 1.0, 0.0
+    end
+    local ceil_x = math_ceil(dx)
+    local b = -ceil_x
+    local s = xhi + b
+    local z = s - xhi
+    local f = math_ceil(s + (((xhi - (s - z)) + (b - z)) + xlo))
+    s = ceil_x + f
+    z = s - ceil_x
+    return s, (ceil_x - (s - z)) + (f - z)
+end

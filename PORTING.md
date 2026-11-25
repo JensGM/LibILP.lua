@@ -534,6 +534,19 @@ source.
      cdscalar pass checks the text of the functions it copies;
      `CD_FINGERPRINT` in `tools/build.lua` holds the new text.
    - Time on planner_1: 13.8 s to 10.5 s.
+2. **HighsCDouble temporaries held as pairs in callers.**
+   - What changed: HighsCDouble gets pair forms of its operations
+     (`pairAdd`, `pairTimesNum`, `pairDiv` and the rest). Each takes and
+     returns hi, lo as two numbers, and its body is the method or operator
+     it names. HighsDomain, HighsLinearSumBounds, HPresolve,
+     strengthenInequalities, extractCliques and the VarBound code use them
+     where C++ keeps a HighsCDouble local or vector element that is never
+     handed out as an object.
+   - Why it is equivalent: the operations are the same, only the storage
+     changes. A value is turned back into a table wherever the C++ passes it
+     on, and `x:add(x)` keeps the method form, because it reads `x.lo`
+     after changing it.
+   - Time on planner_1: 10.5 s to 5.6 s.
 
 ## Listed differences from HiGHS
 

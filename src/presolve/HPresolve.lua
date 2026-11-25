@@ -64,6 +64,20 @@ local H = LibILP.highs
 -- (read again by HPresolve.new, so that this file also loads before them)
 local HighsCDouble = H.HighsCDouble
 local HighsIntegers = H.HighsIntegers
+local pairMinusNum, pairDivNum = HighsCDouble and HighsCDouble.pairMinusNum, HighsCDouble and HighsCDouble.pairDivNum
+local pairTimesNum, pairPlusNum = HighsCDouble and HighsCDouble.pairTimesNum, HighsCDouble and HighsCDouble.pairPlusNum
+local addToRowLowerPair, addToRowUpperPair -- (below, after addToRowUpper)
+-- a zero to negate at run time: -zero is the -0.0 that unary minus gives HighsCDouble.new(x).lo
+-- (a literal -0.0 could share the constant 0 in Lua 5.1)
+local zero = 0.0
+
+-- ((HighsCDouble.new(a) - b) / v):double() for numbers a, b, v, on pairs:
+-- minus(CD(a), b), then div(., v)
+local function cdSubDivDouble(a, b, v)
+    local hi, lo = pairMinusNum(a, 0.0, b)
+    hi, lo = pairDivNum(hi, lo, v)
+    return hi + lo
+end
 local vec, vecPush, vecResize, vecAssign, vecClear = H.vec, H.vecPush, H.vecResize, H.vecAssign, H.vecClear
 
 local kHighsInf = math.huge
@@ -288,6 +302,8 @@ end
 function HPresolve.new()
     HighsCDouble = H.HighsCDouble
     HighsIntegers = H.HighsIntegers
+    pairMinusNum, pairDivNum = HighsCDouble.pairMinusNum, HighsCDouble.pairDivNum
+    pairTimesNum, pairPlusNum = HighsCDouble.pairTimesNum, HighsCDouble.pairPlusNum
     local self = setmetatable({
         -- pointer to model and options that where presolved
         model = nil,
@@ -1125,7 +1141,7 @@ function HPresolve:updateRowDualImpliedBounds(row, col, val)
 
     local function checkImpliedBound(row, col, val, dualRowBnd, residualAct, direction)
         if direction * residualAct <= -kHighsInf then return end
-        local impliedBound = ((HighsCDouble.new(dualRowBnd) - residualAct) / val):double()
+        local impliedBound = cdSubDivDouble(dualRowBnd, residualAct, val) -- ((CD(dualRowBnd) - residualAct) / val):double()
 
         if math_abs(impliedBound) * kHighsTiny > dual_feasibility_tolerance then return end
 
@@ -1191,7 +1207,7 @@ function HPresolve:updateColImpliedBounds(row, col, val)
 
     local function checkImpliedBound(row, col, val, rowBnd, residualAct, direction)
         if direction * residualAct <= -kHighsInf then return kOk end
-        local impliedBound = ((HighsCDouble.new(rowBnd) - residualAct) / val):double()
+        local impliedBound = cdSubDivDouble(rowBnd, residualAct, val) -- ((CD(rowBnd) - residualAct) / val):double()
 
         if math_abs(impliedBound) * kHighsTiny > primal_feastol then return kOk end
 
@@ -1447,6 +1463,22 @@ end
 function HPresolve:addToRowUpper(row, delta)
     if self.model.row_upper_[row] == kHighsInf then return end
     self:changeRowUpper(row, HighsCDouble.double(delta + self.model.row_upper_[row]))
+end
+
+-- addToRowLower and addToRowUpper with a HighsCDouble delta given as dhi, dlo:
+-- HighsCDouble.double(delta + rowbound) is plus(delta, rowbound)
+addToRowLowerPair = function(self, row, dhi, dlo)
+    local rowLower = self.model.row_lower_[row]
+    if rowLower == -kHighsInf then return end
+    local hi, lo = pairPlusNum(dhi, dlo, rowLower)
+    self:changeRowLower(row, hi + lo)
+end
+
+addToRowUpperPair = function(self, row, dhi, dlo)
+    local rowUpper = self.model.row_upper_[row]
+    if rowUpper == kHighsInf then return end
+    local hi, lo = pairPlusNum(dhi, dlo, rowUpper)
+    self:changeRowUpper(row, hi + lo)
 end
 
 function HPresolve:findNonzero(row, col)
@@ -2674,14 +2706,14 @@ function HPresolve:doubletonEq(postsolve_stack, row, rowType)
         -- substLower if (-substcoef/staycoef) is positive, i.e. if the
         -- coefficients have opposite sign
         stayImplLower = substLower == -kHighsInf and -kHighsInf or
-            ((HighsCDouble.new(rhs) - substcoef * substLower) / staycoef):double()
+            cdSubDivDouble(rhs, substcoef * substLower, staycoef)
         stayImplUpper = substUpper == kHighsInf and kHighsInf or
-            ((HighsCDouble.new(rhs) - substcoef * substUpper) / staycoef):double()
+            cdSubDivDouble(rhs, substcoef * substUpper, staycoef)
     else
         stayImplLower = substUpper == kHighsInf and -kHighsInf or
-            ((HighsCDouble.new(rhs) - substcoef * substUpper) / staycoef):double()
+            cdSubDivDouble(rhs, substcoef * substUpper, staycoef)
         stayImplUpper = substLower == -kHighsInf and kHighsInf or
-            ((HighsCDouble.new(rhs) - substcoef * substLower) / staycoef):double()
+            cdSubDivDouble(rhs, substcoef * substLower, staycoef)
     end
 
     -- possibly tighten bounds of the column that stays
@@ -4678,7 +4710,7 @@ function HPresolve:computeColBounds(col, boundCol, boundColValue, boundColCoeffP
             end
             if residual == kHighsInf then return -copysign(kHighsInf, triplet.jval) end
         end
-        local bound = ((HighsCDouble.new(rhs) - residual) / triplet.jval):double()
+        local bound = cdSubDivDouble(rhs, residual, triplet.jval) -- ((CD(rhs) - residual) / triplet.jval):double()
         -- round bounds on integer columns. implied bounds hold for every
         -- feasible solution, so rounding them with the primal feasibility
         -- tolerance is safe. worst-case bounds are values at which the row is
@@ -4934,8 +4966,10 @@ substituteCol = function(self, substcol, staycol, offset, scale, row)
         self:unlink(colpos)
 
         -- adjust the sides
-        self:addToRowLower(colrow, -HighsCDouble.new(colval) * offset)
-        self:addToRowUpper(colrow, -HighsCDouble.new(colval) * offset)
+        -- -HighsCDouble.new(colval) * offset (the same value for both), on pairs
+        local dhi, dlo = pairTimesNum(-colval, -zero, offset)
+        addToRowLowerPair(self, colrow, dhi, dlo)
+        addToRowUpperPair(self, colrow, dhi, dlo)
 
         self:addToMatrix(colrow, staycol, scale * colval)
 
@@ -5036,8 +5070,10 @@ function HPresolve:removeFixedCol(col, fixval)
         local colpos = coliter
         coliter = Anext[coliter]
 
-        self:addToRowLower(colrow, -HighsCDouble.new(colval) * fixval)
-        self:addToRowUpper(colrow, -HighsCDouble.new(colval) * fixval)
+        -- -HighsCDouble.new(colval) * fixval (the same value for both), on pairs
+        local dhi, dlo = pairTimesNum(-colval, -zero, fixval)
+        addToRowLowerPair(self, colrow, dhi, dlo)
+        addToRowUpperPair(self, colrow, dhi, dlo)
 
         self:unlink(colpos)
 

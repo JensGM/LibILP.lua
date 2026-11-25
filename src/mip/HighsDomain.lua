@@ -2298,7 +2298,9 @@ function HighsDomain:adjustedLb(col, boundVal) return adjustedLbPair(self, col, 
 -- = (rhi, rlo), and whether (HighsCDouble.abs(boundVal) * kHighsTiny):gt(feastol)
 -- is false; returns boundVal's hi, lo and that flag. The bodies of
 -- pairNumMinus, pairDivNum, pairAbs and pairTimesNum written out in turn (the
--- split of the constant kHighsTiny is made once, at load).
+-- split of the constant kHighsTiny is made once, at load). (Its body is
+-- written out at its two callers, which make the split of val once for it
+-- and their pairTimesNum; it stays here as their reference.)
 local function rowBoundVal(Rside, rhi, rlo, val, feastol)
     -- pairNumMinus(Rside, rhi, rlo)
     local nhi, nlo = -rhi, -rlo
@@ -2366,6 +2368,11 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
         ---@type number
         local val = Rvalue[Roffset + i]
         local rhi, rlo -- minresact
+        -- split(val): pairTimesNum below and pairDivNum in the bound make it
+        -- of the same number, with the same operations; made once
+        local vs = factor * val
+        local b1 = vs - (vs - val)
+        local b2 = val - b1
         -- chi, clo = activityContributionMinPair(val, col_lower_[col], col_upper_[col]), written out
         local chi, clo
         local bnd, infinite
@@ -2384,9 +2391,6 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
             local s = factor * bnd
             local a1 = s - (s - bnd)
             local a2 = bnd - a1
-            s = factor * val
-            local b1 = s - (s - val)
-            local b2 = val - b1
             local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
             local c = 0.0 * val
             local x = c + hi
@@ -2411,8 +2415,51 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
 
         if not skip then
             -- boundVal = (Rupper - minresact) / val, and
-            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local bhi, blo, small = rowBoundVal(Rupper, rhi, rlo, val, feastol)
+            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol()):
+            -- rowBoundVal(Rupper, rhi, rlo, val, feastol) written out, with the
+            -- split of val made above
+            local bhi, blo, small
+            do
+                local Rside = Rupper
+                local nhi, nlo = -rhi, -rlo
+                local x = nhi + Rside
+                local z = x - nhi
+                bhi, blo = x, ((nhi - (x - z)) + (Rside - z)) + nlo
+                local dhi, dlo = bhi / val, blo / val
+                local th = dhi * val
+                local s = factor * dhi
+                local a1 = s - (s - dhi)
+                local a2 = dhi - a1
+                local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+                local c = dlo * val
+                x = c + th
+                z = x - c
+                tl = tl + ((c - (x - z)) + (th - z))
+                th = x
+                local b = -bhi
+                x = th + b
+                z = x - th
+                local chi2 = x
+                local clo2 = ((th - (x - z)) + (b - z)) + tl - blo
+                chi2 = chi2 / val
+                clo2 = clo2 / val
+                b = -chi2
+                x = dhi + b
+                z = x - dhi
+                bhi, blo = x, ((dhi - (x - z)) + (b - z)) + dlo - clo2
+                local ahi, alo = bhi, blo
+                if ahi + alo < 0 then ahi, alo = -ahi, -alo end
+                local hi = ahi * kHighsTiny
+                s = factor * ahi
+                a1 = s - (s - ahi)
+                a2 = ahi - a1
+                local lo = a2 * tinyB2 - (((hi - a1 * tinyB1) - a2 * tinyB1) - a1 * tinyB2)
+                c = alo * kHighsTiny
+                x = c + hi
+                z = x - c
+                ahi, alo = x, lo + ((c - (x - z)) + (hi - z))
+                small = not (ahi + alo > feastol)
+            end
             if small then
                 if val > 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)
@@ -2454,6 +2501,10 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
         ---@type number
         local val = Rvalue[Roffset + i]
         local rhi, rlo -- maxresact
+        -- split(val), made once (as in propagateRowUpper)
+        local vs = factor * val
+        local b1 = vs - (vs - val)
+        local b2 = val - b1
         -- chi, clo = activityContributionMaxPair(val, col_lower_[col], col_upper_[col]), written out
         local chi, clo
         local bnd, infinite
@@ -2472,9 +2523,6 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
             local s = factor * bnd
             local a1 = s - (s - bnd)
             local a2 = bnd - a1
-            s = factor * val
-            local b1 = s - (s - val)
-            local b2 = val - b1
             local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
             local c = 0.0 * val
             local x = c + hi
@@ -2499,8 +2547,51 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
 
         if not skip then
             -- boundVal = (Rlower - maxresact) / val, and
-            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local bhi, blo, small = rowBoundVal(Rlower, rhi, rlo, val, feastol)
+            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol()):
+            -- rowBoundVal(Rlower, rhi, rlo, val, feastol) written out, with the
+            -- split of val made above
+            local bhi, blo, small
+            do
+                local Rside = Rlower
+                local nhi, nlo = -rhi, -rlo
+                local x = nhi + Rside
+                local z = x - nhi
+                bhi, blo = x, ((nhi - (x - z)) + (Rside - z)) + nlo
+                local dhi, dlo = bhi / val, blo / val
+                local th = dhi * val
+                local s = factor * dhi
+                local a1 = s - (s - dhi)
+                local a2 = dhi - a1
+                local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+                local c = dlo * val
+                x = c + th
+                z = x - c
+                tl = tl + ((c - (x - z)) + (th - z))
+                th = x
+                local b = -bhi
+                x = th + b
+                z = x - th
+                local chi2 = x
+                local clo2 = ((th - (x - z)) + (b - z)) + tl - blo
+                chi2 = chi2 / val
+                clo2 = clo2 / val
+                b = -chi2
+                x = dhi + b
+                z = x - dhi
+                bhi, blo = x, ((dhi - (x - z)) + (b - z)) + dlo - clo2
+                local ahi, alo = bhi, blo
+                if ahi + alo < 0 then ahi, alo = -ahi, -alo end
+                local hi = ahi * kHighsTiny
+                s = factor * ahi
+                a1 = s - (s - ahi)
+                a2 = ahi - a1
+                local lo = a2 * tinyB2 - (((hi - a1 * tinyB1) - a2 * tinyB1) - a1 * tinyB2)
+                c = alo * kHighsTiny
+                x = c + hi
+                z = x - c
+                ahi, alo = x, lo + ((c - (x - z)) + (hi - z))
+                small = not (ahi + alo > feastol)
+            end
             if small then
                 if val < 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)

@@ -4379,6 +4379,8 @@ function ConflictSet.new(localdom_, globaldom_)
 end
 
 -- struct ResolveCandidate { double delta; double baseBound; double prio; HighsInt boundPos; HighsInt valuePos; }
+-- (the explain functions build the candidates they keep with these fields
+-- directly, from locals)
 local function newResolveCandidate()
     return { delta = 0.0, baseBound = 0.0, prio = 0.0, boundPos = -1, valuePos = 0 }
 end
@@ -4603,58 +4605,63 @@ function ConflictSet:explainBoundChangeGeq(currentFrontier, domchg, inds, vals, 
         if col == domchg.domchg.column then
             domchgVal = val
         else
-            local cand = newResolveCandidate()
-            cand.valuePos = i
+            -- the candidate's fields are held in locals and the
+            -- ResolveCandidate is made only when it is kept (every field is
+            -- set by then; one that is not kept is never read)
+            local cBoundPos, cBaseBound, cDelta, cPrio = -1, 0.0, 0.0, 0.0
             local keep = true
 
             if val > 0 then
                 local ub
-                ub, cand.boundPos = localdom:getColUpperPos(col, domchg.pos)
-                if globaldom.col_upper_[col] <= ub or cand.boundPos == -1 then
+                ub, cBoundPos = localdom:getColUpperPos(col, domchg.pos)
+                if globaldom.col_upper_[col] <= ub or cBoundPos == -1 then
                     keep = false
                 else
-                    local it = currentFrontier:find(cand.boundPos)
+                    local it = currentFrontier:find(cBoundPos)
                     if it ~= nil then
-                        cand.baseBound = it.domchg.boundval
-                        if cand.baseBound ~= globaldom.col_upper_[col] then
-                            M:add(val * (CD(cand.baseBound) - globaldom.col_upper_[col]))
+                        cBaseBound = it.domchg.boundval
+                        if cBaseBound ~= globaldom.col_upper_[col] then
+                            M:add(val * (CD(cBaseBound) - globaldom.col_upper_[col]))
                         end
-                        if cand.baseBound <= ub then keep = false end
+                        if cBaseBound <= ub then keep = false end
                     else
-                        cand.baseBound = globaldom.col_upper_[col]
+                        cBaseBound = globaldom.col_upper_[col]
                     end
 
                     if keep then
-                        cand.delta = val * (ub - cand.baseBound)
-                        cand.prio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
+                        cDelta = val * (ub - cBaseBound)
+                        cPrio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
                     end
                 end
             else
                 local lb
-                lb, cand.boundPos = localdom:getColLowerPos(col, domchg.pos)
-                if globaldom.col_lower_[col] >= lb or cand.boundPos == -1 then
+                lb, cBoundPos = localdom:getColLowerPos(col, domchg.pos)
+                if globaldom.col_lower_[col] >= lb or cBoundPos == -1 then
                     keep = false
                 else
-                    local it = currentFrontier:find(cand.boundPos)
+                    local it = currentFrontier:find(cBoundPos)
 
                     if it ~= nil then
-                        cand.baseBound = it.domchg.boundval
-                        if cand.baseBound ~= globaldom.col_lower_[col] then
-                            M:add(val * (CD(cand.baseBound) - globaldom.col_lower_[col]))
+                        cBaseBound = it.domchg.boundval
+                        if cBaseBound ~= globaldom.col_lower_[col] then
+                            M:add(val * (CD(cBaseBound) - globaldom.col_lower_[col]))
                         end
-                        if cand.baseBound >= lb then keep = false end
+                        if cBaseBound >= lb then keep = false end
                     else
-                        cand.baseBound = globaldom.col_lower_[col]
+                        cBaseBound = globaldom.col_lower_[col]
                     end
 
                     if keep then
-                        cand.delta = val * (lb - cand.baseBound)
-                        cand.prio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
+                        cDelta = val * (lb - cBaseBound)
+                        cPrio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
                     end
                 end
             end
 
-            if keep then vecPush(resolveBuffer, cand) end
+            if keep then
+                vecPush(resolveBuffer, { delta = cDelta, baseBound = cBaseBound, prio = cPrio, boundPos = cBoundPos,
+                    valuePos = i })
+            end
         end
     end
 
@@ -4726,58 +4733,61 @@ function ConflictSet:explainBoundChangeLeq(currentFrontier, domchg, inds, vals, 
         if col == domchg.domchg.column then
             domchgVal = val
         else
-            local cand = newResolveCandidate()
-            cand.valuePos = i
+            -- (the candidate made only when kept, as in explainBoundChangeGeq)
+            local cBoundPos, cBaseBound, cDelta, cPrio = -1, 0.0, 0.0, 0.0
             local keep = true
 
             if val > 0 then
                 local lb
-                lb, cand.boundPos = localdom:getColLowerPos(col, domchg.pos)
-                if globaldom.col_lower_[col] >= lb or cand.boundPos == -1 then
+                lb, cBoundPos = localdom:getColLowerPos(col, domchg.pos)
+                if globaldom.col_lower_[col] >= lb or cBoundPos == -1 then
                     keep = false
                 else
-                    local it = currentFrontier:find(cand.boundPos)
+                    local it = currentFrontier:find(cBoundPos)
 
                     if it ~= nil then
-                        cand.baseBound = it.domchg.boundval
-                        if cand.baseBound ~= globaldom.col_lower_[col] then
-                            M:add(val * (CD(cand.baseBound) - globaldom.col_lower_[col]))
+                        cBaseBound = it.domchg.boundval
+                        if cBaseBound ~= globaldom.col_lower_[col] then
+                            M:add(val * (CD(cBaseBound) - globaldom.col_lower_[col]))
                         end
-                        if cand.baseBound >= lb then keep = false end
+                        if cBaseBound >= lb then keep = false end
                     else
-                        cand.baseBound = globaldom.col_lower_[col]
+                        cBaseBound = globaldom.col_lower_[col]
                     end
 
                     if keep then
-                        cand.delta = val * (lb - cand.baseBound)
-                        cand.prio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
+                        cDelta = val * (lb - cBaseBound)
+                        cPrio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
                     end
                 end
             else
                 local ub
-                ub, cand.boundPos = localdom:getColUpperPos(col, domchg.pos)
-                if globaldom.col_upper_[col] <= ub or cand.boundPos == -1 then
+                ub, cBoundPos = localdom:getColUpperPos(col, domchg.pos)
+                if globaldom.col_upper_[col] <= ub or cBoundPos == -1 then
                     keep = false
                 else
-                    local it = currentFrontier:find(cand.boundPos)
+                    local it = currentFrontier:find(cBoundPos)
                     if it ~= nil then
-                        cand.baseBound = it.domchg.boundval
-                        if cand.baseBound ~= globaldom.col_upper_[col] then
-                            M:add(val * (CD(cand.baseBound) - globaldom.col_upper_[col]))
+                        cBaseBound = it.domchg.boundval
+                        if cBaseBound ~= globaldom.col_upper_[col] then
+                            M:add(val * (CD(cBaseBound) - globaldom.col_upper_[col]))
                         end
-                        if cand.baseBound <= ub then keep = false end
+                        if cBaseBound <= ub then keep = false end
                     else
-                        cand.baseBound = globaldom.col_upper_[col]
+                        cBaseBound = globaldom.col_upper_[col]
                     end
 
                     if keep then
-                        cand.delta = val * (ub - cand.baseBound)
-                        cand.prio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
+                        cDelta = val * (ub - cBaseBound)
+                        cPrio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
                     end
                 end
             end
 
-            if keep then vecPush(resolveBuffer, cand) end
+            if keep then
+                vecPush(resolveBuffer, { delta = cDelta, baseBound = cBaseBound, prio = cPrio, boundPos = cBoundPos,
+                    valuePos = i })
+            end
         end
     end
 
@@ -4963,33 +4973,36 @@ function ConflictSet:explainInfeasibilityGeq(inds, vals, len, rhs, maxAct, off)
         local col = inds[off + i]
         local val = vals[off + i]
 
-        local cand = newResolveCandidate()
-        cand.valuePos = i
+        -- (the candidate made only when kept, as in explainBoundChangeGeq)
+        local cBoundPos, cBaseBound, cDelta, cPrio = -1, 0.0, 0.0, 0.0
         local keep = true
 
         if val > 0 then
             local ub
-            ub, cand.boundPos = localdom:getColUpperPos(col, infeasible_pos)
-            cand.baseBound = globaldom.col_upper_[col]
-            if cand.baseBound <= ub or cand.boundPos == -1 then
+            ub, cBoundPos = localdom:getColUpperPos(col, infeasible_pos)
+            cBaseBound = globaldom.col_upper_[col]
+            if cBaseBound <= ub or cBoundPos == -1 then
                 keep = false
             else
-                cand.delta = val * (ub - cand.baseBound)
-                cand.prio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
+                cDelta = val * (ub - cBaseBound)
+                cPrio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
             end
         else
             local lb
-            lb, cand.boundPos = localdom:getColLowerPos(col, infeasible_pos)
-            cand.baseBound = globaldom.col_lower_[col]
-            if cand.baseBound >= lb or cand.boundPos == -1 then
+            lb, cBoundPos = localdom:getColLowerPos(col, infeasible_pos)
+            cBaseBound = globaldom.col_lower_[col]
+            if cBaseBound >= lb or cBoundPos == -1 then
                 keep = false
             else
-                cand.delta = val * (lb - cand.baseBound)
-                cand.prio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
+                cDelta = val * (lb - cBaseBound)
+                cPrio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
             end
         end
 
-        if keep then vecPush(resolveBuffer, cand) end
+        if keep then
+            vecPush(resolveBuffer, { delta = cDelta, baseBound = cBaseBound, prio = cPrio, boundPos = cBoundPos,
+                valuePos = i })
+        end
     end
 
     sortRange(resolveBuffer, 0, resolveBuffer.n, resolveCandidateLess)
@@ -5015,33 +5028,36 @@ function ConflictSet:explainInfeasibilityLeq(inds, vals, len, rhs, minAct, off)
         local col = inds[off + i]
         local val = vals[off + i]
 
-        local cand = newResolveCandidate()
-        cand.valuePos = i
+        -- (the candidate made only when kept, as in explainBoundChangeGeq)
+        local cBoundPos, cBaseBound, cDelta, cPrio = -1, 0.0, 0.0, 0.0
         local keep = true
 
         if val > 0 then
             local lb
-            lb, cand.boundPos = localdom:getColLowerPos(col, infeasible_pos)
-            cand.baseBound = globaldom.col_lower_[col]
-            if cand.baseBound >= lb or cand.boundPos == -1 then
+            lb, cBoundPos = localdom:getColLowerPos(col, infeasible_pos)
+            cBaseBound = globaldom.col_lower_[col]
+            if cBaseBound >= lb or cBoundPos == -1 then
                 keep = false
             else
-                cand.delta = val * (lb - cand.baseBound)
-                cand.prio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
+                cDelta = val * (lb - cBaseBound)
+                cPrio = computePrio(val, lb, globaldom.col_lower_[col], nodequeue:numNodesUp(col))
             end
         else
             local ub
-            ub, cand.boundPos = localdom:getColUpperPos(col, infeasible_pos)
-            cand.baseBound = globaldom.col_upper_[col]
-            if cand.baseBound <= ub or cand.boundPos == -1 then
+            ub, cBoundPos = localdom:getColUpperPos(col, infeasible_pos)
+            cBaseBound = globaldom.col_upper_[col]
+            if cBaseBound <= ub or cBoundPos == -1 then
                 keep = false
             else
-                cand.delta = val * (ub - cand.baseBound)
-                cand.prio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
+                cDelta = val * (ub - cBaseBound)
+                cPrio = computePrio(val, ub, globaldom.col_upper_[col], nodequeue:numNodesDown(col))
             end
         end
 
-        if keep then vecPush(resolveBuffer, cand) end
+        if keep then
+            vecPush(resolveBuffer, { delta = cDelta, baseBound = cBaseBound, prio = cPrio, boundPos = cBoundPos,
+                valuePos = i })
+        end
     end
 
     sortRange(resolveBuffer, 0, resolveBuffer.n, resolveCandidateLess)

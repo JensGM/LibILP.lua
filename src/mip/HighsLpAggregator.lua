@@ -9,6 +9,11 @@
 -- C++ returns pointers into the middle of an array; 0 if not returned).
 local H = LibILP.highs
 
+local type = type
+
+-- (std::numeric_limits<double>::min)(), as in HighsSparseVectorSum.lua
+local kDoubleMin = 2.2250738585072014e-308
+
 local HighsLpAggregator = {}
 HighsLpAggregator.__index = HighsLpAggregator
 H.HighsLpAggregator = HighsLpAggregator
@@ -25,7 +30,31 @@ function HighsLpAggregator:addRow(row, weight)
     start = start or 0
 
     local vectorsum = self.vectorsum
-    for i = 0, len - 1 do vectorsum:add(inds[start + i], weight * vals[start + i]) end
+    if type(weight) == "number" then
+        -- vectorsum.add(inds[i], weight * vals[i]), written out: the double
+        -- overload of HighsSparseVectorSum::add, with HighsCDouble's += and
+        -- operator=(double) done on the entry's two fields
+        local values, nonzeroinds = vectorsum.values, vectorsum.nonzeroinds
+        for i = 0, len - 1 do
+            local index = inds[start + i]
+            local value = weight * vals[start + i]
+            local entry = values[index]
+            local hi, lo = entry.hi, entry.lo
+            if hi + lo ~= 0.0 then
+                local x = value + hi
+                local z = x - value
+                hi, lo = x, lo + ((value - (x - z)) + (hi - z))
+            else
+                hi, lo = value, 0.0
+                nonzeroinds[nonzeroinds.n] = index
+                nonzeroinds.n = nonzeroinds.n + 1
+            end
+            if hi + lo == 0.0 then hi, lo = kDoubleMin, 0.0 end
+            entry.hi, entry.lo = hi, lo
+        end
+    else
+        for i = 0, len - 1 do vectorsum:add(inds[start + i], weight * vals[start + i]) end
+    end
 
     vectorsum:add(self.lprelaxation:getLp().num_col_ + row, -weight)
 end

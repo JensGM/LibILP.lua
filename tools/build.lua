@@ -4796,9 +4796,23 @@ for _, f in ipairs(files) do
     if opts.on.localise or opts.on.fold or opts.on.inline or opts.on.devirt or opts.on.hoist or opts.on.inlinefn or opts.on.cdscalar or opts.on.lambda then transformFile(f) end
 end
 local outFiles = {}
-local passes2 = opts.passes2 and dofile(TOOLS_DIR .. "/passes2.lua").setup(opts.passes2, { lex = lex, parse = parse, printAst = printAst, walk = walk, strip = opts.on.strip, readFile = readFile, bump = function(p, w, n) bump({ path = p }, w, n) end })
-for _, f in ipairs(files) do
-    local text = printAst(f.ast, opts.on.strip)
+local P2mod = opts.passes2 and dofile(TOOLS_DIR .. "/passes2.lua")
+local passes2 = P2mod and P2mod.setup(opts.passes2, { lex = lex, parse = parse, printAst = printAst, walk = walk, strip = opts.on.strip, readFile = readFile,
+    bump = function(p, w, n) bump({ path = p }, w, n) end, fixedName = fixedName,
+    -- where the function H.name of the loaded library was defined: path, line
+    hDefAt = function(name)
+        local v = rawget(loadedH, name)
+        if type(v) ~= "function" then return nil end
+        local info = debug.getinfo(v, "S")
+        if info.what ~= "Lua" then return nil end
+        return info.source:sub(2), info.linedefined
+    end })
+local printed = {}
+for i, f in ipairs(files) do printed[i] = { path = f.path, text = printAst(f.ast, opts.on.strip) } end
+-- (the whole-program facts of passes2's xinline: every file's text, in TOC order)
+if passes2 and P2mod.prepare then P2mod.prepare(printed) end
+for i, f in ipairs(files) do
+    local text = printed[i].text
     if passes2 then text = passes2(text, f.path) end
     local chunk, problem = loadstring(text, "@" .. opts.out .. "/" .. f.path)
     if not chunk then error("build: the output for " .. f.path .. " does not compile: " .. problem) end

@@ -110,3 +110,18 @@ settings and the in-game benchmark's model (`bench`). main: planner_2
      98.5 % of `sparse_combine` calls (planner_1, planner_2, bench).
    - Extra check: the differential test, keys drawn at random so that the
      memo is filled and read in random order.
+
+Times of the whole branch (tunings 1 to 3, 5 to 8; 4 reverted) on lua-5.1,
+collector running, three rounds alternated on one core, mean (range), and
+the share of main's time:
+
+| Model | Faithful source | Build output |
+|---|---|---|
+| planner_1 | 5.77 s to 3.81 s (3.68-3.95), 0.66 | 5.42 s to 3.36 s, 0.62 |
+| planner_2 | 44.81 s to 41.55 s (40.29-42.90), 0.93 | 43.10 s to 39.14 s, 0.91 |
+| bench | 6.04 s to 5.18 s (5.06-5.34), 0.86 | 5.69 s to 4.85 s, 0.85 |
+| alchemy B | 113.70 s to 105.76 s (104.3-107.3), 0.93 | |
+| bell5 | 38.17 s to 37.59 s, 0.98 | |
+
+Allocation of the whole branch: planner_2 4050.0 to 3853.9 MB, bench 493.0
+to 476.0 MB (build output 472.5 to 455.5 MB).

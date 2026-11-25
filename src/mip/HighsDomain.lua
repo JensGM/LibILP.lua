@@ -755,14 +755,16 @@ function CutpoolPropagation:recomputeCapacityThreshold(cut)
     local arvalue = matrix:getARvalue()
     local col_lower_, col_upper_ = domain.col_lower_, domain.col_upper_
     local capacityThreshold_ = self.capacityThreshold_
-    capacityThreshold_[cut] = -domain:feastol()
+    -- (domain:feastol() called once: nothing below changes it)
+    local feastol = domain:feastol()
+    capacityThreshold_[cut] = -feastol
     for i = start, end_ - 1 do
-        if col_upper_[arindex[i]] ~= col_lower_[arindex[i]] then
+        local col = arindex[i]
+        if col_upper_[col] ~= col_lower_[col] then
             local threshold = math_abs(arvalue[i]) *
-                boundRange(col_upper_[arindex[i]], col_lower_[arindex[i]], domain:feastol(),
-                    domain:variableType(arindex[i]))
+                boundRange(col_upper_[col], col_lower_[col], feastol, domain:variableType(col))
 
-            capacityThreshold_[cut] = stdmax(stdmax(capacityThreshold_[cut], threshold), domain:feastol())
+            capacityThreshold_[cut] = stdmax(stdmax(capacityThreshold_[cut], threshold), feastol)
         end
     end
 end
@@ -805,9 +807,16 @@ function CutpoolPropagation:cutDeleted(cut, deletedOnlyForPropagation)
 end
 
 function CutpoolPropagation:markPropagateCut(cut)
-    if self.propagatecutflags_[cut] == 0 and
-        (self.activitycutsinf_[cut] == 1 or
-            (self.cutpool:getRhs()[cut] - self.activitycuts_[cut]):le(self.capacityThreshold_[cut])) then
+    if self.propagatecutflags_[cut] ~= 0 then return end
+    -- activitycutsinf_[cut] == 1 or (rhs[cut] - activitycuts_[cut]):le(capacityThreshold_[cut]),
+    -- the difference on pairs
+    local mark = self.activitycutsinf_[cut] == 1
+    if not mark then
+        local act = self.activitycuts_[cut]
+        local hi, lo = pairNumMinus(self.cutpool:getRhs()[cut], act.hi, act.lo)
+        mark = hi + lo <= self.capacityThreshold_[cut]
+    end
+    if mark then
         vecPush(self.propagatecutinds_, cut)
         self.propagatecutflags_[cut] = bor(self.propagatecutflags_[cut], 1)
     end
@@ -1135,30 +1144,32 @@ function DualFixProbingPropagation:cacheGlobalRedundantRows()
     vecResize(global, numCandidates)
 end
 
+-- (the RowSide { row, isRhs } is made only where it is stored; rowSideIndex of
+-- it is 2 * row + 1 for the right-hand side, 2 * row + 0 for the left)
 function DualFixProbingPropagation:updateRhsRedundant(row)
-    local idx = { row = row, isRhs = true }
-    if self.domain.activitymaxinf_[row] ~= 0 or self.redundantRowFlags_[rowSideIndex(idx)] or
+    local sideIndex = 2 * row + 1
+    if self.domain.activitymaxinf_[row] ~= 0 or self.redundantRowFlags_[sideIndex] or
         self.mipsolver.model_.row_upper_[row] == kHighsInf then
         return
     end
 
     if self.domain:isRowUpperRedundant(row) then
-        vecPush(self.redundantRowInds_, idx)
-        self.redundantRowFlags_[rowSideIndex(idx)] = true
+        vecPush(self.redundantRowInds_, { row = row, isRhs = true })
+        self.redundantRowFlags_[sideIndex] = true
         if not self:isEnabled() then self.numGlobalRedundantRows_ = self.numGlobalRedundantRows_ + 1 end
     end
 end
 
 function DualFixProbingPropagation:updateLhsRedundant(row)
-    local idx = { row = row, isRhs = false }
-    if self.domain.activitymininf_[row] ~= 0 or self.redundantRowFlags_[rowSideIndex(idx)] or
+    local sideIndex = 2 * row + 0
+    if self.domain.activitymininf_[row] ~= 0 or self.redundantRowFlags_[sideIndex] or
         self.mipsolver.model_.row_lower_[row] == -kHighsInf then
         return
     end
 
     if self.domain:isRowLowerRedundant(row) then
-        vecPush(self.redundantRowInds_, idx)
-        self.redundantRowFlags_[rowSideIndex(idx)] = true
+        vecPush(self.redundantRowInds_, { row = row, isRhs = false })
+        self.redundantRowFlags_[sideIndex] = true
         if not self:isEnabled() then self.numGlobalRedundantRows_ = self.numGlobalRedundantRows_ + 1 end
     end
 end
@@ -2234,6 +2245,7 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
     boundchgsOffset = boundchgsOffset or 0
     if ninfmin > 1 then return 0 end
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
+    local feastol = self:feastol() -- (mipdata_.feastol: read once, nothing below changes it)
     local numchgs = 0
     for i = 0, Rlen - 1 do
         yieldWork = yieldWork + 1
@@ -2259,9 +2271,10 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
             local bhi, blo = pairNumMinus(Rupper, rhi, rlo)
             bhi, blo = pairDivNum(bhi, blo, val)
             -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local ahi, alo = pairAbs(bhi, blo)
+            local ahi, alo = bhi, blo -- pairAbs(bhi, blo)
+            if ahi + alo < 0 then ahi, alo = -ahi, -alo end
             ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
-            if not (ahi + alo > self:feastol()) then
+            if not (ahi + alo > feastol) then
                 if val > 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
@@ -2293,6 +2306,7 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
     boundchgsOffset = boundchgsOffset or 0
     if ninfmax > 1 then return 0 end
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
+    local feastol = self:feastol() -- (mipdata_.feastol: read once, nothing below changes it)
     local numchgs = 0
     for i = 0, Rlen - 1 do
         yieldWork = yieldWork + 1
@@ -2318,9 +2332,10 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
             local bhi, blo = pairNumMinus(Rlower, rhi, rlo)
             bhi, blo = pairDivNum(bhi, blo, val)
             -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local ahi, alo = pairAbs(bhi, blo)
+            local ahi, alo = bhi, blo -- pairAbs(bhi, blo)
+            if ahi + alo < 0 then ahi, alo = -ahi, -alo end
             ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
-            if not (ahi + alo > self:feastol()) then
+            if not (ahi + alo > feastol) then
                 if val < 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
@@ -2375,6 +2390,8 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
     local activitymininf_, activitymaxinf_ = self.activitymininf_, self.activitymaxinf_
     local capacityThreshold_ = self.capacityThreshold_
     local dualFixProbingPropagation = self.dualFixProbingPropagation
+    -- (members nothing in the loop below assigns, read once)
+    local recordRedundantRows_, propagateflags_ = self.recordRedundantRows_, self.propagateflags_
 
     if self.objProp_:isActive() then
         self.objProp_:updateActivityLbChange(col, oldbound, newbound)
@@ -2393,7 +2410,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
             local act = activitymin_[row]
             act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(deltamin)
 
-            if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
+            if recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] ~= -kHighsInf and mip.row_upper_[row] == kHighsInf then
                 self:updateRedundantRows(row)
             end
@@ -2412,7 +2429,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
                     break
                 end
 
-                if activitymininf_[row] <= 1 and not self.propagateflags_[row] and mip.row_upper_[row] ~= kHighsInf then
+                if activitymininf_[row] <= 1 and not propagateflags_[row] and mip.row_upper_[row] ~= kHighsInf then
                     self:markPropagate(row)
                 end
             end
@@ -2422,7 +2439,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
             local act = activitymax_[row]
             act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(deltamax)
 
-            if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
+            if recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] == -kHighsInf and mip.row_upper_[row] ~= kHighsInf then
                 self:updateRedundantRows(row)
             end
@@ -2441,7 +2458,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
                     break
                 end
 
-                if activitymaxinf_[row] <= 1 and not self.propagateflags_[row] and mip.row_lower_[row] ~= -kHighsInf then
+                if activitymaxinf_[row] <= 1 and not propagateflags_[row] and mip.row_lower_[row] ~= -kHighsInf then
                     self:markPropagate(row)
                 end
             end
@@ -2504,6 +2521,8 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
     local activitymininf_, activitymaxinf_ = self.activitymininf_, self.activitymaxinf_
     local capacityThreshold_ = self.capacityThreshold_
     local dualFixProbingPropagation = self.dualFixProbingPropagation
+    -- (members nothing in the loop below assigns, read once)
+    local recordRedundantRows_, propagateflags_ = self.recordRedundantRows_, self.propagateflags_
 
     if self.objProp_:isActive() then
         self.objProp_:updateActivityUbChange(col, oldbound, newbound)
@@ -2522,7 +2541,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
             local act = activitymax_[row]
             act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymax_[row]:add(deltamax)
 
-            if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
+            if recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] == -kHighsInf and mip.row_upper_[row] ~= kHighsInf then
                 self:updateRedundantRows(row)
             end
@@ -2541,7 +2560,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
                     break
                 end
 
-                if activitymaxinf_[row] <= 1 and not self.propagateflags_[row] and mip.row_lower_[row] ~= -kHighsInf then
+                if activitymaxinf_[row] <= 1 and not propagateflags_[row] and mip.row_lower_[row] ~= -kHighsInf then
                     self:markPropagate(row)
                 end
             end
@@ -2551,7 +2570,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
             local act = activitymin_[row]
             act.hi, act.lo = pairAdd(act.hi, act.lo, dhi, dlo) -- activitymin_[row]:add(deltamin)
 
-            if self.recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
+            if recordRedundantRows_ and not dualFixProbingPropagation:isZeroCostFixingActive() and
                 mip.row_lower_[row] ~= -kHighsInf and mip.row_upper_[row] == kHighsInf then
                 self:updateRedundantRows(row)
             end
@@ -2570,7 +2589,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
                     break
                 end
 
-                if activitymininf_[row] <= 1 and not self.propagateflags_[row] and mip.row_upper_[row] ~= kHighsInf then
+                if activitymininf_[row] <= 1 and not propagateflags_[row] and mip.row_upper_[row] ~= kHighsInf then
                     self:markPropagate(row)
                 end
             end
@@ -2630,17 +2649,20 @@ function HighsDomain:recomputeCapacityThreshold(row)
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
     local capacityThreshold_ = self.capacityThreshold_
 
-    capacityThreshold_[row] = -self:feastol()
+    -- (self:feastol() is mipdata_.feastol, which nothing below changes: called once)
+    local feastol = self:feastol()
+    local ARindex_, ARvalue_ = mipdata_.ARindex_, mipdata_.ARvalue_
+    capacityThreshold_[row] = -feastol
     for i = start, end_ - 1 do
         yieldWork = yieldWork + 1
         if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
-        local col = mipdata_.ARindex_[i]
+        local col = ARindex_[i]
 
         if col_upper_[col] ~= col_lower_[col] then
-            local threshold = math_abs(mipdata_.ARvalue_[i]) *
-                boundRange(col_upper_[col], col_lower_[col], self:feastol(), self:variableType(col))
+            local threshold = math_abs(ARvalue_[i]) *
+                boundRange(col_upper_[col], col_lower_[col], feastol, self:variableType(col))
 
-            capacityThreshold_[row] = stdmax(stdmax(capacityThreshold_[row], threshold), self:feastol())
+            capacityThreshold_[row] = stdmax(stdmax(capacityThreshold_[row], threshold), feastol)
         end
     end
 end
@@ -3092,6 +3114,20 @@ function HighsDomain:backtrack()
     return backtrackboundchg
 end
 
+-- propRowNumChangedBounds_[k] = { first = 0, second = 0 } for k < n: the
+-- slot's pair is set to zeros where it exists (the pairs are only ever
+-- reached through their slot, so the values seen are the same)
+local function resetNumChangedBounds(v, n)
+    for k = 0, n - 1 do
+        local e = v[k]
+        if e then
+            e.first, e.second = 0, 0
+        else
+            v[k] = { first = 0, second = 0 }
+        end
+    end
+end
+
 function HighsDomain:propagate()
     local propagateinds = vec()
     local mipsolver = self.mipsolver
@@ -3151,7 +3187,7 @@ function HighsDomain:propagate()
 
             if not self.infeasible_ then
                 local propRowNumChangedBounds_ = self.propRowNumChangedBounds_
-                for k = 0, numproprows - 1 do propRowNumChangedBounds_[k] = { first = 0, second = 0 } end
+                resetNumChangedBounds(propRowNumChangedBounds_, numproprows)
                 propRowNumChangedBounds_.n = numproprows
 
                 local function propagateIndex(k)
@@ -3236,7 +3272,7 @@ function HighsDomain:propagate()
 
                 if not self.infeasible_ then
                     local propRowNumChangedBounds_ = self.propRowNumChangedBounds_
-                    for k = 0, numproprows - 1 do propRowNumChangedBounds_[k] = { first = 0, second = 0 } end
+                    resetNumChangedBounds(propRowNumChangedBounds_, numproprows)
                     propRowNumChangedBounds_.n = numproprows
 
                     local function propagateIndex(k)

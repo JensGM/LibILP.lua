@@ -2631,13 +2631,63 @@ function HEkk:fullPrice(full_col, full_row)
     if analysis_.analyse_simplex_summary_data then analysis_:operationRecordAfter(H.kSimplexNlaPriceFull, full_row) end
 end
 
+-- (port) Scratch storage for the local vectors that computePrimal,
+-- computeDual and factorSolveError make on every call. Each call site keeps
+-- its vector here, by HEkk (weak keys, nothing is stored on the HEkk
+-- itself), and gets it back in the state a new one would have: a new
+-- HVector set up to the same size, or a new vecNew(n, fill). A size that
+-- differs from the last one at that site gets a new vector, as before. The
+-- vectors never leave the function that uses them.
+local scratchByEkk = setmetatable({}, { __mode = "k" })
+
+-- HVector.new() followed by v:setup(size). setup() itself assigns array,
+-- cwork and iwork in full and resets the scalars; index, packIndex and
+-- packValue, which setup() only resizes (a new vector's entries are 0), are
+-- zeroed here. Nothing writes those six tables past the lengths setup()
+-- gives them, so a vector set up again to the same size holds what a new
+-- one holds.
+local function scratchHVector(self, site, size)
+    local scratch = scratchByEkk[self]
+    if scratch == nil then
+        scratch = {}
+        scratchByEkk[self] = scratch
+    end
+    local v = scratch[site]
+    if v == nil or v.size ~= size then
+        v = HVector.new()
+        scratch[site] = v
+        v:setup(size)
+        return v
+    end
+    v:setup(size)
+    vecAssign(v.index, size, 0)
+    vecAssign(v.packIndex, size, 0)
+    vecAssign(v.packValue, size, 0)
+    return v
+end
+
+-- vecNew(n, fill), in the same way
+local function scratchVecNew(self, site, n, fill)
+    local scratch = scratchByEkk[self]
+    if scratch == nil then
+        scratch = {}
+        scratchByEkk[self] = scratch
+    end
+    local v = scratch[site]
+    if v == nil or v.n ~= n then
+        v = vecNew(n, fill)
+        scratch[site] = v
+        return v
+    end
+    return vecAssign(v, n, fill)
+end
+
 function HEkk:computePrimal()
     local lp_, info_, basis_ = self.lp_, self.info_, self.basis_
     local num_row = lp_.num_row_
     local num_col = lp_.num_col_
     -- Setup a local buffer for the values of basic variables
-    local primal_col = HVector.new()
-    primal_col:setup(num_row)
+    local primal_col = scratchHVector(self, "primal_col", num_row)
     primal_col:clear()
     local nonbasicFlag_, workValue_ = basis_.nonbasicFlag_, info_.workValue_
     local a_matrix_ = lp_.a_matrix_
@@ -2671,8 +2721,7 @@ function HEkk:computeDual()
     local lp_, info_, basis_ = self.lp_, self.info_, self.basis_
     local num_row, num_col = lp_.num_row_, lp_.num_col_
     -- Create a local buffer for the pi vector
-    local dual_col = HVector.new()
-    dual_col:setup(num_row)
+    local dual_col = scratchHVector(self, "dual_col", num_row)
     dual_col:clear()
     local workCost_, workShift_, workDual_ = info_.workCost_, info_.workShift_, info_.workDual_
     local basicIndex_ = basis_.basicIndex_
@@ -2691,8 +2740,7 @@ function HEkk:computeDual()
     if dual_col.count ~= 0 then
         self:fullBtran(dual_col)
         -- Create a local buffer for the values of reduced costs
-        local dual_row = HVector.new()
-        dual_row:setup(num_col)
+        local dual_row = scratchHVector(self, "dual_row", num_col)
         self:fullPrice(dual_col, dual_row)
         local dual_row_array, dual_col_array = dual_row.array, dual_col.array
         for i = 0, num_col - 1 do workDual_[i] = workDual_[i] - dual_row_array[i] end
@@ -3465,10 +3513,8 @@ function HEkk:factorSolveError()
     local a_matrix = lp_.a_matrix_
     local basic_index = self.basis_.basicIndex_
     local ar_matrix = self.ar_matrix_
-    local btran_rhs = HVector.new()
-    local ftran_rhs = HVector.new()
-    btran_rhs:setup(num_row)
-    ftran_rhs:setup(num_row)
+    local btran_rhs = scratchHVector(self, "btran_rhs", num_row)
+    local ftran_rhs = scratchHVector(self, "ftran_rhs", num_row)
 
     -- Solve for a random solution
     local random = H.HighsRandom.new(1)
@@ -3478,7 +3524,7 @@ function HEkk:factorSolveError()
     local solution_num_nz = min(ideal_solution_num_nz, floor((num_row + 1) / 2))
     local solution_value = vec()
     local solution_index = vec()
-    local solution_nonzero = vecNew(num_row, 0)
+    local solution_nonzero = scratchVecNew(self, "solution_nonzero", num_row, 0)
     while true do
         local iRow = random:integer(num_row)
         if solution_nonzero[iRow] == 0 then
@@ -3493,9 +3539,9 @@ function HEkk:factorSolveError()
     end
 
     btran_rhs:clear()
-    local btran_solution = vecNew(num_row, 0)
+    local btran_solution = scratchVecNew(self, "btran_solution", num_row, 0)
     for iX = 0, solution_value.n - 1 do btran_solution[solution_index[iX]] = solution_value[iX] end
-    local btran_scattered_rhs = vecNew(num_col + num_row, 0)
+    local btran_scattered_rhs = scratchVecNew(self, "btran_scattered_rhs", num_col + num_row, 0)
     local nonbasicFlag_ = self.basis_.nonbasicFlag_
     for iX = 0, solution_value.n - 1 do
         local iRow = solution_index[iX]

@@ -342,3 +342,4 @@ src\ipm\hipo\ipm\Solver.lua
 src\ipm\HipoWrapper.lua
 src\Shells.lua
 src\Interface.lua
+Bench.lua

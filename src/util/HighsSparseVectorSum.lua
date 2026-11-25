@@ -9,7 +9,10 @@
 --   sum:getValueCDouble(index)              getValue<HighsCDouble>(index): a new HighsCDouble
 --   sum:partition(pred)                     pred(index); the number of indices that satisfy it
 --   sum:cleanup(isZero)                     isZero(pos, val)
--- `values` is a vector of HighsCDouble, one object for each entry.
+-- `values` is a vector of HighsCDouble, one object for each entry, made when
+-- the entry is first added to: an entry that is nil is zero (HighsCDouble()).
+-- Most entries of a sum over a whole LP are never touched, and C++'s zeros
+-- cost nothing to make where a table each costs an allocation here.
 local H = LibILP.highs
 
 local HighsCDouble = H.HighsCDouble
@@ -31,17 +34,28 @@ function HighsSparseVectorSum.new(dimension)
 end
 
 function HighsSparseVectorSum:setDimension(dimension)
-    -- values.resize(dimension): new entries are HighsCDouble() (zero)
+    -- values.resize(dimension): new entries are HighsCDouble() (zero), here
+    -- nil (an entry left over from a longer life is dropped)
     local values = self.values
-    for index = values.n, dimension - 1 do values[index] = HighsCDouble.new(0.0) end
+    for index = values.n, dimension - 1 do
+        if values[index] ~= nil then values[index] = nil end
+    end
     values.n = dimension
     -- nonzeroinds.reserve(dimension): nothing to do
 end
 
 -- void add(HighsInt index, double value); void add(HighsInt index, HighsCDouble value);
 function HighsSparseVectorSum:add(index, value)
-    local entry = self.values[index]
-    if entry.hi + entry.lo ~= 0.0 then
+    local values = self.values
+    local entry = values[index]
+    if entry == nil then
+        -- (an entry not yet made is zero: values[index] = value)
+        entry = HighsCDouble.new(value)
+        values[index] = entry
+        local nonzeroinds = self.nonzeroinds
+        nonzeroinds[nonzeroinds.n] = index
+        nonzeroinds.n = nonzeroinds.n + 1
+    elseif entry.hi + entry.lo ~= 0.0 then
         -- entry:add(value), written out on the entry's fields (the method itself
         -- where value is the entry: x:add(x) reads x.lo after changing it)
         if type(value) == "number" then
@@ -65,6 +79,7 @@ function HighsSparseVectorSum:getNonzeros() return self.nonzeroinds end
 -- template <typename T = double> T getValue(HighsInt index) const
 function HighsSparseVectorSum:getValue(index)
     local entry = self.values[index]
+    if entry == nil then return 0.0 end -- (HighsCDouble() is 0.0 + 0.0)
     return entry.hi + entry.lo
 end
 
@@ -82,7 +97,7 @@ function HighsSparseVectorSum:clear()
         -- values.assign(values.size(), false)
         for index = 0, values.n - 1 do
             local entry = values[index]
-            entry.hi, entry.lo = 0.0, 0.0
+            if entry ~= nil then entry.hi, entry.lo = 0.0, 0.0 end
         end
     end
     vecClear(nonzeroinds)

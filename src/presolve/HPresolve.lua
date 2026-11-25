@@ -1118,6 +1118,28 @@ function HPresolve:checkUpdateRowDualImpliedBounds(col)
     return ok, myDualRowLower, myDualRowUpper
 end
 
+-- the lambda checkImpliedBound of updateRowDualImpliedBounds(row, col, val),
+-- with what it captures (this, dual_feasibility_tolerance, threshold) as
+-- arguments: a function made once instead of a closure per call
+local function dualCheckImpliedBound(self, dual_feasibility_tolerance, threshold, row, col, val, dualRowBnd,
+                                     residualAct, direction)
+    if direction * residualAct <= -kHighsInf then return end
+    local impliedBound = cdSubDivDouble(dualRowBnd, residualAct, val) -- ((CD(dualRowBnd) - residualAct) / val):double()
+
+    if math_abs(impliedBound) * kHighsTiny > dual_feasibility_tolerance then return end
+
+    if direction * val > 0 then
+        -- only tighten bound if it is tighter by a wide enough margin
+        if impliedBound < self.implRowDualUpper[row] - threshold then
+            self:changeImplRowDualUpper(row, impliedBound, col)
+        end
+    else
+        if impliedBound > self.implRowDualLower[row] + threshold then
+            self:changeImplRowDualLower(row, impliedBound, col)
+        end
+    end
+end
+
 -- updateRowDualImpliedBounds(row, col, val) and updateRowDualImpliedBounds(col)
 function HPresolve:updateRowDualImpliedBounds(row, col, val)
     if col == nil then
@@ -1139,31 +1161,15 @@ function HPresolve:updateRowDualImpliedBounds(row, col, val)
     local dual_feasibility_tolerance = self.options.dual_feasibility_tolerance
     local threshold = 1000 * dual_feasibility_tolerance
 
-    local function checkImpliedBound(row, col, val, dualRowBnd, residualAct, direction)
-        if direction * residualAct <= -kHighsInf then return end
-        local impliedBound = cdSubDivDouble(dualRowBnd, residualAct, val) -- ((CD(dualRowBnd) - residualAct) / val):double()
-
-        if math_abs(impliedBound) * kHighsTiny > dual_feasibility_tolerance then return end
-
-        if direction * val > 0 then
-            -- only tighten bound if it is tighter by a wide enough margin
-            if impliedBound < self.implRowDualUpper[row] - threshold then
-                self:changeImplRowDualUpper(row, impliedBound, col)
-            end
-        else
-            if impliedBound > self.implRowDualLower[row] + threshold then
-                self:changeImplRowDualLower(row, impliedBound, col)
-            end
-        end
-    end
-
+    -- (the lambda checkImpliedBound is dualCheckImpliedBound below, with what it
+    -- captures as arguments)
     if dualRowUpper ~= kHighsInf then
-        checkImpliedBound(row, col, val, dualRowUpper,
+        dualCheckImpliedBound(self, dual_feasibility_tolerance, threshold, row, col, val, dualRowUpper,
             self.impliedDualRowBounds:getResidualSumLowerOrig(col, row, val), 1)
     end
 
     if dualRowLower ~= -kHighsInf then
-        checkImpliedBound(row, col, val, dualRowLower,
+        dualCheckImpliedBound(self, dual_feasibility_tolerance, threshold, row, col, val, dualRowLower,
             self.impliedDualRowBounds:getResidualSumUpperOrig(col, row, val), -1)
     end
 end
@@ -1183,6 +1189,59 @@ function HPresolve:checkUpdateColImpliedBounds(row)
     return ok, myRowLower, myRowUpper
 end
 
+-- the lambda checkImpliedBound of updateColImpliedBounds(row, col, val), with
+-- what it captures (this, primal_feastol, threshold; model and mipsolver are
+-- read from this) as arguments: a function made once instead of a closure per call
+local function colCheckImpliedBound(self, primal_feastol, threshold, row, col, val, rowBnd, residualAct, direction)
+    if direction * residualAct <= -kHighsInf then return kOk end
+    local impliedBound = cdSubDivDouble(rowBnd, residualAct, val) -- ((CD(rowBnd) - residualAct) / val):double()
+
+    if math_abs(impliedBound) * kHighsTiny > primal_feastol then return kOk end
+
+    local model = self.model
+    local mipsolver = self.mipsolver
+
+    -- do not use the implied bound if this a not a model row, since the
+    -- row can be removed and should not be used, e.g., to identify a
+    -- column as implied free
+    local useImplBound = mipsolver == nil or not mipsolver.mipdata_.postSolveStack:isCutRow(row)
+
+    if direction * val > 0 then
+        -- upper bound
+        -- when solving a MIP, keep (1) tighter bounds on integer variables
+        -- or (2) implied bound (as column bound)
+        local updateColBound = mipsolver ~= nil and
+            ((model.integrality_[col] ~= kContinuous and impliedBound < model.col_upper_[col] - primal_feastol) or
+                (not useImplBound and impliedBound < model.col_upper_[col] - threshold))
+
+        -- only tighten bound if it is tighter by a wide enough margin
+        if useImplBound and impliedBound < self.implColUpper[col] - threshold then
+            self:changeImplColUpper(col, impliedBound, row)
+        end
+        if updateColBound then
+            local r = self:changeColUpper(col, impliedBound)
+            if r ~= kOk then return r end
+        end
+    else
+        -- lower bound
+        -- when solving a MIP, keep (1) tighter bounds on integer variables
+        -- or (2) implied bound (as column bound)
+        local updateColBound = mipsolver ~= nil and
+            ((model.integrality_[col] ~= kContinuous and impliedBound > model.col_lower_[col] + primal_feastol) or
+                (not useImplBound and impliedBound > model.col_lower_[col] + threshold))
+
+        -- only tighten bound if it is tighter by a wide enough margin
+        if useImplBound and impliedBound > self.implColLower[col] + threshold then
+            self:changeImplColLower(col, impliedBound, row)
+        end
+        if updateColBound then
+            local r = self:changeColLower(col, impliedBound)
+            if r ~= kOk then return r end
+        end
+    end
+    return kOk
+end
+
 -- updateColImpliedBounds(row, col, val) and updateColImpliedBounds(row)
 function HPresolve:updateColImpliedBounds(row, col, val)
     if col == nil then
@@ -1200,67 +1259,20 @@ function HPresolve:updateColImpliedBounds(row, col, val)
     local ok, rowLower, rowUpper = self:checkUpdateColImpliedBounds(row)
     if not ok then return kOk end
 
-    local model = self.model
-    local mipsolver = self.mipsolver
     local primal_feastol = self.primal_feastol
     local threshold = 1000 * primal_feastol
 
-    local function checkImpliedBound(row, col, val, rowBnd, residualAct, direction)
-        if direction * residualAct <= -kHighsInf then return kOk end
-        local impliedBound = cdSubDivDouble(rowBnd, residualAct, val) -- ((CD(rowBnd) - residualAct) / val):double()
-
-        if math_abs(impliedBound) * kHighsTiny > primal_feastol then return kOk end
-
-        -- do not use the implied bound if this a not a model row, since the
-        -- row can be removed and should not be used, e.g., to identify a
-        -- column as implied free
-        local useImplBound = mipsolver == nil or not mipsolver.mipdata_.postSolveStack:isCutRow(row)
-
-        if direction * val > 0 then
-            -- upper bound
-            -- when solving a MIP, keep (1) tighter bounds on integer variables
-            -- or (2) implied bound (as column bound)
-            local updateColBound = mipsolver ~= nil and
-                ((model.integrality_[col] ~= kContinuous and impliedBound < model.col_upper_[col] - primal_feastol) or
-                    (not useImplBound and impliedBound < model.col_upper_[col] - threshold))
-
-            -- only tighten bound if it is tighter by a wide enough margin
-            if useImplBound and impliedBound < self.implColUpper[col] - threshold then
-                self:changeImplColUpper(col, impliedBound, row)
-            end
-            if updateColBound then
-                local r = self:changeColUpper(col, impliedBound)
-                if r ~= kOk then return r end
-            end
-        else
-            -- lower bound
-            -- when solving a MIP, keep (1) tighter bounds on integer variables
-            -- or (2) implied bound (as column bound)
-            local updateColBound = mipsolver ~= nil and
-                ((model.integrality_[col] ~= kContinuous and impliedBound > model.col_lower_[col] + primal_feastol) or
-                    (not useImplBound and impliedBound > model.col_lower_[col] + threshold))
-
-            -- only tighten bound if it is tighter by a wide enough margin
-            if useImplBound and impliedBound > self.implColLower[col] + threshold then
-                self:changeImplColLower(col, impliedBound, row)
-            end
-            if updateColBound then
-                local r = self:changeColLower(col, impliedBound)
-                if r ~= kOk then return r end
-            end
-        end
-        return kOk
-    end
-
+    -- (the lambda checkImpliedBound is colCheckImpliedBound above, with what it
+    -- captures as arguments)
     if rowUpper ~= kHighsInf then
-        local r = checkImpliedBound(row, col, val, rowUpper, self.impliedRowBounds:getResidualSumLowerOrig(row, col, val),
-            1)
+        local r = colCheckImpliedBound(self, primal_feastol, threshold, row, col, val, rowUpper,
+            self.impliedRowBounds:getResidualSumLowerOrig(row, col, val), 1)
         if r ~= kOk then return r end
     end
 
     if rowLower ~= -kHighsInf then
-        local r = checkImpliedBound(row, col, val, rowLower, self.impliedRowBounds:getResidualSumUpperOrig(row, col, val),
-            -1)
+        local r = colCheckImpliedBound(self, primal_feastol, threshold, row, col, val, rowLower,
+            self.impliedRowBounds:getResidualSumUpperOrig(row, col, val), -1)
         if r ~= kOk then return r end
     end
 
@@ -2898,6 +2910,77 @@ function HPresolve:emptyRow(postsolve_stack, row)
     return self:checkLimits(postsolve_stack)
 end
 
+-- The lambdas of rowPresolve that are made on every call, as functions made
+-- once, with what they capture as arguments (in rowPresolve: this, model,
+-- options, primal_feastol, impliedRowBounds, postsolve_stack, logging_on;
+-- none of them changes during a call).
+local function rowPresolveCheckRowPrimalInfeasible(model, primal_feastol, impliedRowBounds, row)
+    if impliedRowBounds:getSumLower(row) > model.row_upper_[row] + primal_feastol or
+        impliedRowBounds:getSumUpper(row) < model.row_lower_[row] - primal_feastol then
+        return Result.kPrimalInfeasible
+    end
+    return kOk
+end
+
+local function rowPresolveCheckRowDualInfeasible(self, model, options, row)
+    if (self.implRowDualLower[row] > options.dual_feasibility_tolerance and model.row_lower_[row] == -kHighsInf) or
+        (self.implRowDualUpper[row] < -options.dual_feasibility_tolerance and model.row_upper_[row] == kHighsInf) then
+        return Result.kDualInfeasible
+    end
+    return kOk
+end
+
+local function rowPresolveCheckRowRedundant(self, postsolve_stack, logging_on, row)
+    if self:isRedundant(row) then
+        -- row is redundant
+        local presolveRule = self.rowsize[row] ~= 0 and H.kPresolveRuleRedundantRow or H.kPresolveRuleEmptyRow
+        if logging_on then self.analysis_:startPresolveRuleLog(presolveRule) end
+        postsolve_stack:redundantRow(row)
+        self:removeRow(row)
+        logStop(self, logging_on, presolveRule)
+        return self:checkLimits(postsolve_stack)
+    end
+    return kOk
+end
+
+-- lambda for computing offset
+local function rowPresolveComputeOffset(model, col, val)
+    return (HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col])) * math_abs(val)
+end
+
+local function rowPresolveDegree1Tests(self, model, primal_feastol, col, val, direction, rowActivityBound, rowBound)
+    -- return if row is still feasible
+    if direction * rowActivityBound >= direction * rowBound - primal_feastol then return kOk end
+
+    -- tighten bound
+    local rr
+    if direction * val > 0 then
+        rr = self:changeColLower(col, model.col_lower_[col] + 1.0)
+    else
+        rr = self:changeColUpper(col, model.col_upper_[col] - 1.0)
+    end
+    if rr ~= kOk then return rr end
+    return kOk
+end
+
+local function rowPresolveCheckRedundantBounds(self, model, primal_feastol, col, row)
+    -- check if column singleton has redundant bounds
+    if self.colsize[col] ~= 1 then return kOk end
+    local rr
+    if model.col_cost_[col] > 0 then
+        if model.col_lower_[col] > self.implColLower[col] - primal_feastol then
+            rr = self:changeColLower(col, -kHighsInf)
+            if rr ~= kOk then return rr end
+        end
+    else
+        if model.col_upper_[col] < self.implColUpper[col] + primal_feastol then
+            rr = self:changeColUpper(col, kHighsInf)
+            if rr ~= kOk then return rr end
+        end
+    end
+    return kOk
+end
+
 function HPresolve:rowPresolve(postsolve_stack, row)
     local model = self.model
     local options = self.options
@@ -2909,48 +2992,24 @@ function HPresolve:rowPresolve(postsolve_stack, row)
 
     local logging_on = self.analysis_.logging_on_
 
-    local function checkRowPrimalInfeasible(row)
-        if impliedRowBounds:getSumLower(row) > model.row_upper_[row] + primal_feastol or
-            impliedRowBounds:getSumUpper(row) < model.row_lower_[row] - primal_feastol then
-            return Result.kPrimalInfeasible
-        end
-        return kOk
-    end
-
-    local function checkRowDualInfeasible(row)
-        if (self.implRowDualLower[row] > options.dual_feasibility_tolerance and model.row_lower_[row] == -kHighsInf) or
-            (self.implRowDualUpper[row] < -options.dual_feasibility_tolerance and model.row_upper_[row] == kHighsInf) then
-            return Result.kDualInfeasible
-        end
-        return kOk
-    end
-
-    local function checkRowRedundant(row)
-        if self:isRedundant(row) then
-            -- row is redundant
-            local presolveRule = self.rowsize[row] ~= 0 and H.kPresolveRuleRedundantRow or H.kPresolveRuleEmptyRow
-            if logging_on then self.analysis_:startPresolveRuleLog(presolveRule) end
-            postsolve_stack:redundantRow(row)
-            self:removeRow(row)
-            logStop(self, logging_on, presolveRule)
-            return self:checkLimits(postsolve_stack)
-        end
-        return kOk
-    end
+    -- (the lambdas checkRowPrimalInfeasible, checkRowDualInfeasible,
+    -- checkRowRedundant, computeOffset, degree1Tests and checkRedundantBounds
+    -- are the rowPresolve* functions above, with what they capture as
+    -- arguments: made once instead of a closure per call)
 
     -- check for primal infeasibility
-    r = checkRowPrimalInfeasible(row)
+    r = rowPresolveCheckRowPrimalInfeasible(model, primal_feastol, impliedRowBounds, row)
     if r ~= kOk then return r end
 
     -- check for dual infeasibility
-    r = checkRowDualInfeasible(row)
+    r = rowPresolveCheckRowDualInfeasible(self, model, options, row)
     if r ~= kOk then return r end
 
     -- handle special cases directly via a call to the specialized procedure
     if self.rowsize[row] == 1 then return self:singletonRow(postsolve_stack, row) end
 
     -- check for redundancy
-    r = checkRowRedundant(row)
+    r = rowPresolveCheckRowRedundant(self, postsolve_stack, logging_on, row)
     if r ~= kOk then return r end
     if self.rowDeleted[row] then return kOk end
 
@@ -2972,31 +3031,15 @@ function HPresolve:rowPresolve(postsolve_stack, row)
             -- skip continuous variables and non-binary variables
             if not (model.integrality_[col] == kContinuous or model.col_upper_[col] ~= model.col_lower_[col] + 1.0) then
                 -- lambda for computing offset
-                local function computeOffset(col, val)
-                    return (HighsCDouble.new(model.col_upper_[col]) - HighsCDouble.new(model.col_lower_[col])) *
-                        math_abs(val)
-                end
-
-                local function degree1Tests(col, val, direction, rowActivityBound, rowBound)
-                    -- return if row is still feasible
-                    if direction * rowActivityBound >= direction * rowBound - primal_feastol then return kOk end
-
-                    -- tighten bound
-                    local rr
-                    if direction * val > 0 then
-                        rr = self:changeColLower(col, model.col_lower_[col] + 1.0)
-                    else
-                        rr = self:changeColUpper(col, model.col_upper_[col] - 1.0)
-                    end
-                    if rr ~= kOk then return rr end
-                    return kOk
-                end
-
+                -- (lambdas computeOffset and degree1Tests: rowPresolveComputeOffset,
+                -- rowPresolveDegree1Tests)
                 -- perform tests
-                r = degree1Tests(col, val, 1, impliedRowBounds:getSumUpperOrig(row, -computeOffset(col, val)),
+                r = rowPresolveDegree1Tests(self, model, primal_feastol, col, val, 1,
+                    impliedRowBounds:getSumUpperOrig(row, -rowPresolveComputeOffset(model, col, val)),
                     model.row_lower_[row])
                 if r ~= kOk then return r end
-                r = degree1Tests(col, val, -1, impliedRowBounds:getSumLowerOrig(row, computeOffset(col, val)),
+                r = rowPresolveDegree1Tests(self, model, primal_feastol, col, val, -1,
+                    impliedRowBounds:getSumLowerOrig(row, rowPresolveComputeOffset(model, col, val)),
                     model.row_upper_[row])
                 if r ~= kOk then return r end
             end
@@ -3004,27 +3047,9 @@ function HPresolve:rowPresolve(postsolve_stack, row)
     end
 
     -- check for redundancy again
-    r = checkRowRedundant(row)
+    r = rowPresolveCheckRowRedundant(self, postsolve_stack, logging_on, row)
     if r ~= kOk then return r end
     if self.rowDeleted[row] then return kOk end
-
-    local function checkRedundantBounds(col, row)
-        -- check if column singleton has redundant bounds
-        if self.colsize[col] ~= 1 then return kOk end
-        local rr
-        if model.col_cost_[col] > 0 then
-            if model.col_lower_[col] > self.implColLower[col] - primal_feastol then
-                rr = self:changeColLower(col, -kHighsInf)
-                if rr ~= kOk then return rr end
-            end
-        else
-            if model.col_upper_[col] < self.implColUpper[col] + primal_feastol then
-                rr = self:changeColUpper(col, kHighsInf)
-                if rr ~= kOk then return rr end
-            end
-        end
-        return kOk
-    end
 
     -- Store original bounds
     local origRowUpper = model.row_upper_[row]
@@ -3038,7 +3063,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
             self:changeRowUpper(row, model.row_lower_[row])
             postsolve_stack:impliedEquation(row, true, self:getRowVector(row))
             if self.mipsolver == nil then
-                r = checkRedundantBounds(dualLowerSourceCol, row)
+                r = rowPresolveCheckRedundantBounds(self, model, primal_feastol, dualLowerSourceCol, row)
                 if r ~= kOk then return r end
             end
         elseif self:isImpliedEquationAtUpper(row) then
@@ -3047,7 +3072,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
             self:changeRowLower(row, model.row_upper_[row])
             postsolve_stack:impliedEquation(row, false, self:getRowVector(row))
             if self.mipsolver == nil then
-                r = checkRedundantBounds(dualUpperSourceCol, row)
+                r = rowPresolveCheckRedundantBounds(self, model, primal_feastol, dualUpperSourceCol, row)
                 if r ~= kOk then return r end
             end
         end
@@ -3644,7 +3669,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
             end
 
             -- check for redundancy again
-            r = checkRowRedundant(row)
+            r = rowPresolveCheckRowRedundant(self, postsolve_stack, logging_on, row)
             if r ~= kOk then return r end
             if self.rowDeleted[row] then return kOk end
 
@@ -3831,6 +3856,25 @@ function HPresolve:emptyCol(postsolve_stack, col)
     return self:checkLimits(postsolve_stack)
 end
 
+-- the lambda modifyImpliedRowDualBound of colPresolve (lambda for changing
+-- implied row dual), with what it captures (this, model) as arguments
+local function colPresolveModifyImpliedRowDualBound(self, model, col, row, direction, isBoundImplied, numInf)
+    if isBoundImplied and row ~= -1 and numInf == 1 and direction * model.col_cost_[col] >= 0 and
+        not self:isRanged(row) then
+        local nzPos = self:findNonzero(row, col)
+
+        if model.integrality_[col] ~= kInteger or
+            (self.rowsizeInteger[row] == self.rowsize[row] and
+                self:rowCoefficientsIntegral(row, 1.0 / self.Avalue[nzPos])) then
+            if direction * self.Avalue[nzPos] > 0 then
+                self:changeImplRowDualLower(row, 0.0, col)
+            else
+                self:changeImplRowDualUpper(row, 0.0, col)
+            end
+        end
+    end
+end
+
 function HPresolve:colPresolve(postsolve_stack, col, timing)
     local model = self.model
     local allow_rule_ = self.allow_rule_
@@ -3863,34 +3907,19 @@ function HPresolve:colPresolve(postsolve_stack, col, timing)
 
     -- integer columns cannot be used to tighten bounds on dual multipliers
     if self.mipsolver ~= nil then
-        -- lambda for changing implied row dual
-        local function modifyImpliedRowDualBound(col, row, direction, isBoundImplied, numInf)
-            if isBoundImplied and row ~= -1 and numInf == 1 and direction * model.col_cost_[col] >= 0 and
-                not self:isRanged(row) then
-                local nzPos = self:findNonzero(row, col)
-
-                if model.integrality_[col] ~= kInteger or
-                    (self.rowsizeInteger[row] == self.rowsize[row] and
-                        self:rowCoefficientsIntegral(row, 1.0 / self.Avalue[nzPos])) then
-                    if direction * self.Avalue[nzPos] > 0 then
-                        self:changeImplRowDualLower(row, 0.0, col)
-                    else
-                        self:changeImplRowDualUpper(row, 0.0, col)
-                    end
-                end
-            end
-        end
+        -- (the lambda modifyImpliedRowDualBound is colPresolveModifyImpliedRowDualBound
+        -- above, with what it captures as arguments)
 
         -- if there is an infinite or redundant column lower bound, the reduced
         -- cost of the column must not be positive (i.e. <= 0; the upper bound
         -- on the reduced cost is zero).
-        modifyImpliedRowDualBound(col, self.colLowerSource[col], 1, self:isLowerImplied(col),
+        colPresolveModifyImpliedRowDualBound(self, model, col, self.colLowerSource[col], 1, self:isLowerImplied(col),
             self.impliedDualRowBounds:getNumInfSumUpperOrig(col))
 
         -- if there is an infinite or redundant column upper bound, the reduced
         -- cost of the column must not be negative (i.e. >= 0; the lower bound
         -- on the reduced cost is zero).
-        modifyImpliedRowDualBound(col, self.colUpperSource[col], -1, self:isUpperImplied(col),
+        colPresolveModifyImpliedRowDualBound(self, model, col, self.colUpperSource[col], -1, self:isUpperImplied(col),
             self.impliedDualRowBounds:getNumInfSumLowerOrig(col))
 
         -- check if variable is implied integer

@@ -97,21 +97,54 @@ end
 -- cases (math.max(2, nan) is nan, math.max(0, -0) is -0), so they do not
 -- translate std::max/std::min on doubles; use these, with the C++'s argument
 -- order. (Plain Lua 5.1's two-argument math.max/min happen to agree.)
-function H.stdmax(a, b) if a < b then return b end return a end
-function H.stdmin(a, b) if b < a then return b end return a end
+--
+-- H.isnan(x): the port's one test for a NaN (std::isnan). Every NaN test in
+-- src/ goes through it, and no other code may let a NaN reach a comparison.
+-- The game's Lua does not compare a NaN as IEEE 754 says. Measured in the
+-- client on 2026-11-24, with n = 0/0: every comparison the VM makes with a
+-- NaN operand is TRUE: n == n, n >= n, n > 0.01, n < 0.01, 0.01 > n and
+-- n == 0 are all true, n ~= n is false (a NaN equals every number and is
+-- both less and greater than every number); math.max/math.min (C) keep
+-- their first argument when a NaN is involved; tostring(n) is "-nan(ind)".
+-- So `x ~= x` never finds a NaN there. The test below works in both worlds:
+-- under IEEE comparisons (LuaJIT, standard Lua) `x ~= x` is true exactly for
+-- a NaN and `x == 0 and x == 1` never; in the game `x ~= x` is never true and
+-- `x == 0 and x == 1` is true exactly for a NaN (no number equals both).
+local function isnan(x) return x ~= x or (x == 0 and x == 1) end
+H.isnan = isnan
+
+-- std::isfinite: not a NaN and not an infinity (the two infinity tests are
+-- only made on a number that is not a NaN, so they are dependable).
+function H.isfinite(x) return not isnan(x) and x ~= math.huge and x ~= -math.huge end
+-- std::isinf, likewise (in the game a NaN would equal math.huge).
+function H.isinf(x) return not isnan(x) and (x == math.huge or x == -math.huge) end
+
+-- With a NaN either way C++'s comparison is false and the first argument is
+-- returned; that case is taken before the comparison, which the game would
+-- answer true.
+function H.stdmax(a, b)
+    if isnan(a) or isnan(b) then return a end
+    if a < b then return b end
+    return a
+end
+function H.stdmin(a, b)
+    if isnan(a) or isnan(b) then return a end
+    if b < a then return b end
+    return a
+end
 
 -- std::fmax/std::fmin (C99 fmax/fmin, as glibc writes them): a NaN argument
 -- is ignored (the other one is returned); otherwise a >= b (a <= b) gives a.
 function H.fmax(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if isnan(a) then return b end
+    if isnan(b) then return a end
     if a >= b then return a end
     return b
 end
 
 function H.fmin(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if isnan(a) then return b end
+    if isnan(b) then return a end
     if a <= b then return a end
     return b
 end

@@ -24,8 +24,8 @@ local max, min, isfinite = Ipx.max, Ipx.min, Ipx.isfinite
 
 -- std::fmin: the smaller one, the other if one is NaN
 local function fmin(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if H.isnan(a) then return b end
+    if H.isnan(b) then return a end
     if b < a then return b end
     return a
 end
@@ -167,13 +167,17 @@ function IPM:Driver(kkt, iterate, info)
         if info.errflag ~= 0 then break end
         kkt:Factorize(iterate, info)
         if info.errflag ~= 0 then break end
+        H.tick() -- (the port's yield point; also between the steps below)
         self:Predictor(step)
         if info.errflag ~= 0 then break end
+        H.tick()
         self:AddCorrector(step)
         if info.errflag ~= 0 then break end
+        H.tick()
         self:MakeStep(step)
         info.iter = info.iter + 1
         self:PrintOutput()
+        H.tick()
     end
 
     -- Set status_ipm if errflag terminated IPM.
@@ -224,11 +228,14 @@ function IPM:Driver(kkt, iterate, info)
             -- perform centring steps
             local centring_complete = false
             for ii = 0, control_:maxCentringSteps() - 1 do
+                H.tick() -- (the port's yield point; also between the steps below)
                 -- compute centring step
                 self:Centring(step, mu_frozen)
+                H.tick()
 
                 -- assess whether to take the step
                 local accept = self:EvaluateCentringStep(step, prev_ratio, prev_bad_products)
+                H.tick()
                 if not accept then
                     control_:hLog() -- (Point cannot be centred further)
                     centring_complete = true
@@ -438,6 +445,7 @@ function IPM:Predictor(step)
         end
     end
 
+    H.tick() -- (the port's yield point)
     self:SolveNewtonSystem(iterate_:rb(), iterate_:rc(), iterate_:rl(), iterate_:ru(), sl, su, step)
 end
 
@@ -478,6 +486,7 @@ function IPM:AddCorrector(step)
     muaff = muaff / num_finite
     local ratio = muaff / mu
     local sigma = ratio * ratio * ratio
+    H.tick() -- (the port's yield point; also before the solve below)
 
     -- sl = -xl.*zl + sigma*mu - dxl.*dzl
     local sl = vecNew(n + m, 0.0)
@@ -499,6 +508,7 @@ function IPM:AddCorrector(step)
         end
     end
 
+    H.tick() -- (the port's yield point)
     self:SolveNewtonSystem(iterate_:rb(), iterate_:rc(), iterate_:rl(), iterate_:ru(), sl, su, step)
 end
 
@@ -536,6 +546,7 @@ function IPM:Centring(step, mu)
         end
     end
 
+    H.tick() -- (the port's yield point)
     self:SolveNewtonSystem(iterate_:rb(), iterate_:rc(), iterate_:rl(), iterate_:ru(), sl, su, step)
 end
 
@@ -709,6 +720,7 @@ end
 
 function IPM:MakeStep(step, isCentring)
     self:StepSizes(step, isCentring)
+    H.tick() -- (the port's yield point)
     local iterate_ = self.iterate_
 
     local presidual = iterate_:presidual()

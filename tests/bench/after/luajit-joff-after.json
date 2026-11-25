@@ -1,0 +1,91 @@
+{
+ "bit_source": "LuaJIT built-in (C)",
+ "count_bit": false,
+ "files_failed_to_load": [],
+ "interpreter": "LuaJIT 2.1.1767980792 (JIT off: interpreter)",
+ "label": "luajit-joff-after",
+ "load": [
+  {
+   "cpu": 0.125448,
+   "wall": 0.14445137977600098
+  },
+  {
+   "cpu": 0.12911999999999998,
+   "wall": 0.14812850952148438
+  },
+  {
+   "cpu": 0.13099799999999995,
+   "wall": 0.15308237075805664
+  }
+ ],
+ "load_cpu_median": 0.12911999999999998,
+ "load_wall_median": 0.14812850952148438,
+ "mem_after_load_kb": 5208.5263671875,
+ "mode": "sync",
+ "presolve": "default",
+ "problems": {
+  "lseu": {
+   "cpu": 13.530775999999999,
+   "lp_iterations": 1669,
+   "mem_before_kb": 5432.4013671875,
+   "mem_end_kb": 5420.7412109375,
+   "mem_peak_kb": 37445.8076171875,
+   "n": 3,
+   "nodes": 9,
+   "objective": 1119.9999999999998,
+   "path": "tests/instances/lseu.mps",
+   "runs": [
+    {
+     "cpu": 13.530775999999999,
+     "lp_iterations": 1669,
+     "mem_before_kb": 5471.8779296875,
+     "mem_end_kb": 5420.3427734375,
+     "mem_peak_kb": 37445.0146484375,
+     "mip_gap": 0,
+     "nodes": 9,
+     "objective": 1119.9999999999998,
+     "read_status": 0,
+     "started": "2026-11-24T20:03:34",
+     "status": "Optimal",
+     "wall": 14.998759269714355
+    },
+    {
+     "cpu": 13.445133999999999,
+     "lp_iterations": 1669,
+     "mem_before_kb": 5432.6630859375,
+     "mem_end_kb": 5420.0029296875,
+     "mem_peak_kb": 37445.8076171875,
+     "mip_gap": 0,
+     "nodes": 9,
+     "objective": 1119.9999999999998,
+     "read_status": 0,
+     "started": "2026-11-24T20:03:49",
+     "status": "Optimal",
+     "wall": 13.525949954986572
+    },
+    {
+     "cpu": 15.264907000000001,
+     "lp_iterations": 1669,
+     "mem_before_kb": 5432.4013671875,
+     "mem_end_kb": 5420.7412109375,
+     "mem_peak_kb": 36614.3701171875,
+     "mip_gap": 0,
+     "nodes": 9,
+     "objective": 1119.9999999999998,
+     "read_status": 0,
+     "started": "2026-11-24T20:04:03",
+     "status": "Optimal",
+     "wall": 16.650615692138672
+    }
+   ],
+   "status": "Optimal",
+   "wall": 14.998759269714355
+  }
+ },
+ "sample_every": 64,
+ "sample_memory": true,
+ "shim": [],
+ "started": "2026-11-24T19:03:34Z",
+ "tick_sites": 231,
+ "version": "Lua 5.1"
+}

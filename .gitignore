@@ -2,3 +2,10 @@ tests/.venv/
 __pycache__/
 reference/
 tests/tmp/
+build/
+build-checked/
+tests/bench/overnight/
+tests/bench/paired/
+tests/bench/results/
+tests/bench/profile/
+tests/bench/drift/

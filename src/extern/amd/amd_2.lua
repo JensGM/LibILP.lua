@@ -188,7 +188,10 @@ function amd.amd_2(n, Pe, Iw, Len, iwlen, pfree, Nv, Next, Last, Head, Elen, Deg
 
     -- WHILE (selecting pivots) DO
 
+    local pivots = 0 -- (for the port's yield point)
     while nel < n do
+        pivots = pivots + 1
+        if pivots % 16 == 0 then H.tick() end -- (the port's yield point)
         -- GET PIVOT OF MINIMUM DEGREE
 
         -- find next supervariable for elimination

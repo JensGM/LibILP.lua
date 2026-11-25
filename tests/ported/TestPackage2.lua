@@ -86,7 +86,8 @@ local code_name = {}
 for name, value in pairs(FilereaderRetcode) do code_name[value] = name end
 
 -- highspy shows a bound of 1e20 or more as infinite (assessLp does that)
-local function isInf(x) return math.abs(x) >= 1e20 end
+-- (a NaN is not: tested through H.isnan, as the game's Lua compares a NaN as true)
+local function isInf(x) return not H.isnan(x) and math.abs(x) >= 1e20 end
 
 local function finiteSum(v)
     local sum = 0
@@ -104,7 +105,11 @@ local function countInf(v)
     return count
 end
 
-local function same(a, b) return a == b or (a ~= a and b ~= b) end
+-- (NaNs through H.isnan: the game's Lua compares a NaN as equal to anything)
+local function same(a, b)
+    if H.isnan(a) or H.isnan(b) then return H.isnan(a) and H.isnan(b) end
+    return a == b
+end
 
 -- the entries of a Hessian as a map "row,col" -> value, lower triangle only, repeated entries summed
 -- and zeros left out: what Highs::passModel keeps of it
@@ -221,7 +226,7 @@ TEST_CASE("package2: atof", "[package2]", function()
     REQUIRE(H.atof("inf") == inf)
     REQUIRE(H.atof("-Infinity") == -inf)
     REQUIRE(H.atof("INFx") == inf)
-    REQUIRE(H.atof("nan") ~= H.atof("nan"))
+    REQUIRE(H.isnan(H.atof("nan")))
     REQUIRE(H.atof("0x10") == 16)
     REQUIRE(H.atof("1e400") == inf)
     REQUIRE(H.atof("0.10000000000000001") == 0.1)
@@ -1082,15 +1087,15 @@ TEST_CASE("package2: files that fail", "[package2]", function()
         REQUIRE(model.lp_.num_row_ == 2, name)
     end
     code, model = read("tests/instances/nan0.mps")
-    REQUIRE(model.lp_.col_cost_[0] ~= model.lp_.col_cost_[0]) -- NaN
+    REQUIRE(H.isnan(model.lp_.col_cost_[0]))
     REQUIRE(model.lp_.col_cost_[1] == -25)
     code, model = read("tests/instances/nan1.mps")
     REQUIRE(vecEqual(model.lp_.col_cost_, vec(-10, -25)))
     -- P2 has 2.0 in ASSEMBLY and nan in FINISHNG
     REQUIRE(model.lp_.a_matrix_.value_[2] == 2)
-    REQUIRE(model.lp_.a_matrix_.value_[3] ~= model.lp_.a_matrix_.value_[3])
+    REQUIRE(H.isnan(model.lp_.a_matrix_.value_[3]))
     code, model = read("tests/instances/nan2.mps")
-    REQUIRE(model.lp_.row_upper_[0] ~= model.lp_.row_upper_[0])
+    REQUIRE(H.isnan(model.lp_.row_upper_[0]))
     REQUIRE(model.lp_.row_upper_[1] == 120)
     -- a file type without a reader
     local options = newOptions()

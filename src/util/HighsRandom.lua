@@ -179,6 +179,7 @@ end
 -- shuffle the given data array
 function HighsRandom:shuffle(data, N)
     for i = N, 2, -1 do
+        if i % 64 == 0 then H.tick() end -- (the port's yield point)
         local pos = self:integer(i)
         data[pos], data[i - 1] = data[i - 1], data[pos]
     end

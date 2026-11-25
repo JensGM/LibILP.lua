@@ -843,6 +843,7 @@ function HighsSearch:stashOpenNodes()
     if nodestack[nodestack.n - 1].opensubtrees == 0 then self:backtrack(false) end
 
     while nodestack.n ~= 0 do
+        H.tick() -- (the port's yield point)
         local oldchangedcols = localdom:getChangedCols().n
         local prune = nodestack[nodestack.n - 1].lower_bound > self:getCutoffBound()
         if not prune then
@@ -976,6 +977,7 @@ function HighsSearch:evaluateNode()
     end
 
     localdom:propagate()
+    H.tick() -- (the port's yield point)
 
     if not self.inheuristic and not localdom:infeasible() then
         if self:getSymmetries().numPerms > 0 and not currnode.stabilizerOrbits and
@@ -1016,12 +1018,14 @@ function HighsSearch:evaluateNode()
         localdom:conflictAnalysis(self:getConflictPool(), mipworker:getGlobalDomain(), pseudocost)
     else
         local lp = self.lp
+        H.tick() -- (the port's yield point)
         lp:flushDomain(localdom)
         lp:setObjectiveLimit(self:getUpperLimit())
 
         local oldnumiters = lp:getNumLpIterations()
         local status = lp:resolveLp(localdom)
         self.lpiterations = self.lpiterations + (lp:getNumLpIterations() - oldnumiters)
+        H.tick() -- (the port's yield point)
 
         currnode.lower_bound = stdmax(localdom:getObjectiveLowerBound(), currnode.lower_bound)
 

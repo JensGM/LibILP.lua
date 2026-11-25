@@ -5,6 +5,8 @@
 --
 -- Calling conventions of this file:
 --   local status = H.solveLpIpx(solver_object)          sets solver_object.model_status_
+--     (both forms return, after their values, the what() of an exception IPX threw, or nil:
+--     the port has no exceptions, so the catch of the caller is told this way)
 --   local status, model_status = H.solveLpIpx(options, timer, lp, highs_basis, highs_solution,
 --                                             model_status, highs_info, callback)
 --     (the two overloads are told apart by the number of arguments; model_status, a reference
@@ -53,11 +55,12 @@ end
 function H.solveLpIpx(options, timer, lp, highs_basis, highs_solution, model_status, highs_info, callback)
     if lp == nil then
         local solver_object = options
-        local status
-        status, solver_object.model_status_ = H.solveLpIpx(solver_object.options_, solver_object.timer_,
+        local status, model_status_, exception = H.solveLpIpx(solver_object.options_, solver_object.timer_,
             solver_object.lp_, solver_object.basis_, solver_object.solution_, solver_object.model_status_,
             solver_object.highs_info_, solver_object.callback_)
-        return status
+        -- (an exception leaves the model status as it was: the catch sets it)
+        if exception == nil then solver_object.model_status_ = model_status_ end
+        return status, exception
     end
     local HighsStatus, HighsModelStatus = H.HighsStatus, H.HighsModelStatus
     -- Use IPX to try to solve the LP
@@ -197,6 +200,11 @@ function H.solveLpIpx(options, timer, lp, highs_basis, highs_solution, model_sta
 
     -- Use IPX to solve the LP!
     local solve_status = lps:Solve()
+    -- An exception thrown in IPX (recorded in its control: see
+    -- ipx/basiclu_wrapper.lua) leaves this function at once; the third value
+    -- is its what(), for the catch of solveLp (SOLVE_CATCH_CALL)
+    local exception = lps.control_.exception_
+    if exception then return HighsStatus.kError, model_status, exception end
 
     local report_solve_data = bit.band(H.kHighsAnalysisLevelSolverSummaryData, options.highs_analysis_level) ~= 0
     -- Get solver and solution information.

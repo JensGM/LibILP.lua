@@ -14,13 +14,12 @@ local Ipx = H.Ipx
 local abs, sqrt, huge = math.abs, math.sqrt, math.huge
 local table_sort = table.sort
 
-local function isfinite(x) return x == x and x ~= huge and x ~= -huge end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 Ipx.isfinite = isfinite
 
 -- std::max and std::min, which return the first argument unless the second is
 -- larger (smaller): not the same as math.max and math.min when one is NaN.
-local function max(a, b) if a < b then return b end return a end
-local function min(a, b) if b < a then return b end return a end
+local max, min = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 Ipx.max, Ipx.min = max, min
 
 function Ipx.AllFinite(x)

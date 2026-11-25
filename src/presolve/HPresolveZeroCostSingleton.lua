@@ -12,7 +12,8 @@ local Result = HPresolve.Result
 
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
-local math_abs, math_max, math_min = math.abs, math.max, math.min
+local math_abs = math.abs
+local stdmax, stdmin = H.stdmax, H.stdmin
 
 function HPresolve:zeroCostSingleton(postsolve_stack, col)
     local model = self.model
@@ -45,8 +46,8 @@ function HPresolve:zeroCostSingleton(postsolve_stack, col)
     local change_from_col_lb = coef * lb
     local change_from_col_ub = coef * ub
 
-    local newRowLower = model.row_lower_[row] - math_max(change_from_col_lb, change_from_col_ub)
-    local newRowUpper = model.row_upper_[row] - math_min(change_from_col_lb, change_from_col_ub)
+    local newRowLower = model.row_lower_[row] - stdmax(change_from_col_lb, change_from_col_ub)
+    local newRowUpper = model.row_upper_[row] - stdmin(change_from_col_lb, change_from_col_ub)
 
     postsolve_stack:zeroCostSingleton(row, col, model.row_lower_[row], model.row_upper_[row], newRowLower,
         newRowUpper, lb, ub, coef, self:getStoredRow())

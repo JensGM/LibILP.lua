@@ -1733,11 +1733,11 @@ TEST_CASE("5a-lp-assess-nan", "[package5a][highs_data]", function()
     lp = smallLp()
     lp.col_cost_[0] = nan
     REQUIRE(H.assessLp(lp, options) == HighsStatus.kOk)
-    REQUIRE(lp.col_cost_[0] ~= lp.col_cost_[0] and lp.has_infinite_cost_ == false)
+    REQUIRE(H.isnan(lp.col_cost_[0]) and lp.has_infinite_cost_ == false)
     lp = smallLp()
     lp.a_matrix_.value_[3] = nan
     REQUIRE(H.assessLp(lp, options) == HighsStatus.kOk)
-    REQUIRE(lp.a_matrix_.index_.n == 7 and lp.a_matrix_.value_[3] ~= lp.a_matrix_.value_[3])
+    REQUIRE(lp.a_matrix_.index_.n == 7 and H.isnan(lp.a_matrix_.value_[3]))
 end)
 
 TEST_CASE("5a-lp-assess-costs-bounds", "[package5a][highs_data]", function()

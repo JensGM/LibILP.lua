@@ -159,6 +159,7 @@ function M.genmmd(neqns, xadj, adjncy, invp, perm, delta, head, qsize, list, mar
                     end
                 end
 
+                if tag % 16 == 0 then H.tick() end -- (the port's yield point)
                 M.mmdelm(mdeg_node, xadj, adjncy, head, invp, perm, qsize, list, marker, maxint, tag)
 
                 num = num + qsize[mdeg_node]

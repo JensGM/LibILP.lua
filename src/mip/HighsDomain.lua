@@ -66,9 +66,15 @@ local kLower = H.HighsBoundType.kLower
 local kUpper = H.HighsBoundType.kUpper
 local kContinuous = H.HighsVarType.kContinuous
 local band, bor = bit.band, bit.bor
-local math_max, math_min, math_abs, math_floor, math_ceil = math.max, math.min, math.abs, math.floor, math.ceil
+local math_min, math_abs, math_floor, math_ceil = math.min, math.abs, math.floor, math.ceil
+-- std::max({a, b, c}) (max_element: the first largest) is stdmax(stdmax(a, b), c)
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable = setmetatable
-local table_sort = table.sort
+
+-- (the port's yield points in the loops over a row or a column: the entries
+-- visited since the last one, counted over calls, so that many short rows or
+-- columns in a row of calls also reach one)
+local yieldWork = 0
 
 local function newDomchg(boundval, column, boundtype) return HighsDomainChange.new(boundval, column, boundtype) end
 
@@ -95,18 +101,12 @@ local function vecCopyPairs(v)
     return c
 end
 
--- sorts v[first .. last - 1] by the strict order before(a, b); the
--- comparators of the pdqsort calls in this file are total orders, so any
--- correct sort gives the result HiGHS gets
-local sortTmp = {}
+-- sorts v[first .. last - 1] by the strict order before(a, b), or by `<`
+-- without one: HiGHS's own pdqsort (H.pdqsort, in Lua so that a long sort can
+-- give the frame back; a table.sort comparator cannot yield), as the C++
+-- calls it (resolveCandidate's operator< is `before`)
 local function sortRange(v, first, last, before)
-    local m = last - first
-    for i = 1, m do sortTmp[i] = v[first + i - 1] end
-    if before then table_sort(sortTmp, before) else table_sort(sortTmp) end
-    for i = 1, m do
-        v[first + i - 1] = sortTmp[i]
-        sortTmp[i] = nil
-    end
+    H.pdqsort(v, first, last, before)
 end
 
 -- std::push_heap / std::pop_heap of libstdc++ with comp(a, b) the "less"
@@ -151,6 +151,10 @@ local function b2n(b) return b and 1 or 0 end
 --------------------------------------------------------------------------
 -- static helpers
 --------------------------------------------------------------------------
+---@param coef number
+---@param lb number
+---@param ub number
+---@return HighsCDouble
 local function activityContributionMin(coef, lb, ub)
     if coef < 0 then
         if ub == kHighsInf then return CD(-kHighsInf) end
@@ -163,6 +167,10 @@ local function activityContributionMin(coef, lb, ub)
     end
 end
 
+---@param coef number
+---@param lb number
+---@param ub number
+---@return HighsCDouble
 local function activityContributionMax(coef, lb, ub)
     if coef < 0 then
         if lb == -kHighsInf then return CD(kHighsInf) end
@@ -177,6 +185,12 @@ end
 
 -- static HighsCDouble computeDelta(double val, double oldbound, double newbound,
 --                                  double inf, HighsInt& numinfs): returns delta, numinfs
+---@param val number
+---@param oldbound number
+---@param newbound number
+---@param inf number
+---@return HighsCDouble
+---@return integer numinfs
 local function computeDelta(val, oldbound, newbound, inf, numinfs)
     if oldbound == inf then
         numinfs = numinfs - 1
@@ -193,7 +207,7 @@ local function boundRange(upper_bound, lower_bound, tolerance, var_type)
     -- the range is infinite if one of the bounds is infinite
     if lower_bound <= -kHighsInf or upper_bound >= kHighsInf then return kHighsInf end
     local range = upper_bound - lower_bound
-    return range - (var_type == kContinuous and math_max(0.3 * range, 1000.0 * tolerance) or tolerance)
+    return range - (var_type == kContinuous and stdmax(0.3 * range, 1000.0 * tolerance) or tolerance)
 end
 
 local function computePrio(val, bound, globalbound, numnodes)
@@ -730,7 +744,7 @@ function CutpoolPropagation:recomputeCapacityThreshold(cut)
                 boundRange(col_upper_[arindex[i]], col_lower_[arindex[i]], domain:feastol(),
                     domain:variableType(arindex[i]))
 
-            capacityThreshold_[cut] = math_max(capacityThreshold_[cut], threshold, domain:feastol())
+            capacityThreshold_[cut] = stdmax(stdmax(capacityThreshold_[cut], threshold), domain:feastol())
         end
     end
 end
@@ -785,6 +799,7 @@ function CutpoolPropagation:updateActivityLbChange(col, oldbound, newbound, thre
     local domain = self.domain
     local matrix = self.cutpool:getMatrix()
     local capacityThreshold_ = self.capacityThreshold_
+    ---@type HighsCDouble[]
     local activitycuts_, activitycutsinf_ = self.activitycuts_, self.activitycutsinf_
 
     if newbound < oldbound and threshold then
@@ -841,6 +856,7 @@ function CutpoolPropagation:updateActivityUbChange(col, oldbound, newbound, thre
     local domain = self.domain
     local matrix = self.cutpool:getMatrix()
     local capacityThreshold_ = self.capacityThreshold_
+    ---@type HighsCDouble[]
     local activitycuts_, activitycutsinf_ = self.activitycuts_, self.activitycutsinf_
 
     if newbound > oldbound and threshold then
@@ -1443,10 +1459,10 @@ function ObjectivePropagation:getPropagationConstraint(domchgStackSize, domchgCo
             if c ~= domchgCol then
                 if cost[c] > 0 then
                     local lb = domain:getColLowerPos(c, domchgStackSize)
-                    if lb < 1 then largest = math_max(largest, cost[c]) end
+                    if lb < 1 then largest = stdmax(largest, cost[c]) end
                 else
                     local ub = domain:getColUpperPos(c, domchgStackSize)
-                    if ub > 0 then largest = math_max(largest, -cost[c]) end
+                    if ub > 0 then largest = stdmax(largest, -cost[c]) end
                 end
             end
         end
@@ -1483,7 +1499,7 @@ function ObjectivePropagation:recomputeCapacityThreshold()
             local bestPos = contributionTree:last()
             if bestPos ~= worstPos then contribution = contribution - contributions[bestPos].contribution end
 
-            self.capacityThreshold = math_max(self.capacityThreshold, contribution * (1.0 - domain:feastol()))
+            self.capacityThreshold = stdmax(self.capacityThreshold, contribution * (1.0 - domain:feastol()))
         end
     end
 
@@ -1492,7 +1508,7 @@ function ObjectivePropagation:recomputeCapacityThreshold()
     for i = partitionStarts[numPartitions], numObjNzs - 1 do
         local col = objNonzeros[i]
 
-        self.capacityThreshold = math_max(self.capacityThreshold,
+        self.capacityThreshold = stdmax(self.capacityThreshold,
             math_abs(cost[col]) * boundRange(domain.col_upper_[col], domain.col_lower_[col], domain:feastol(),
                 domain:variableType(col)))
     end
@@ -1523,13 +1539,13 @@ local function partitionColumnRelaxed(self, partitionPos)
         local bestPos = contributionTree:last()
         local delta = contributions[partitionPos].contribution
         if bestPos ~= partitionPos then delta = delta - contributions[bestPos].contribution end
-        self.capacityThreshold = math_max(delta * (1.0 - domain:feastol()), self.capacityThreshold)
+        self.capacityThreshold = stdmax(delta * (1.0 - domain:feastol()), self.capacityThreshold)
     else
         -- the new linked column could be the one with the new lowest
         -- contribution so update the capacity threshold to ensure propagation
         -- runs when it can be fixed to the bound that yields the highest
         -- objective value
-        self.capacityThreshold = math_max(
+        self.capacityThreshold = stdmax(
             (oldContribution - contributions[partitionPos].contribution) * (1.0 - domain:feastol()),
             self.capacityThreshold)
     end
@@ -1570,7 +1586,7 @@ function ObjectivePropagation:updateActivityLbChange(col, oldbound, newbound)
     local cost = self.cost
     if cost[col] <= 0.0 then
         if cost[col] ~= 0.0 and newbound < oldbound then
-            self.capacityThreshold = math_max(self.capacityThreshold,
+            self.capacityThreshold = stdmax(self.capacityThreshold,
                 -cost[col] * boundRange(domain.col_upper_[col], newbound, domain:feastol(), domain:variableType(col)))
             self.isPropagated = false
         end
@@ -1597,7 +1613,7 @@ function ObjectivePropagation:updateActivityLbChange(col, oldbound, newbound)
         self:debugCheckObjectiveLower()
 
         if newbound < oldbound then
-            self.capacityThreshold = math_max(self.capacityThreshold,
+            self.capacityThreshold = stdmax(self.capacityThreshold,
                 cost[col] * boundRange(domain.col_upper_[col], domain.col_lower_[col], domain:feastol(),
                     domain:variableType(col)))
         elseif self.numInfObjLower == 0 and self.objectiveLower:gt(domain.mipsolver.mipdata_.upper_limit) then
@@ -1622,7 +1638,7 @@ function ObjectivePropagation:updateActivityUbChange(col, oldbound, newbound)
     local cost = self.cost
     if cost[col] >= 0.0 then
         if cost[col] ~= 0.0 and newbound > oldbound then
-            self.capacityThreshold = math_max(self.capacityThreshold,
+            self.capacityThreshold = stdmax(self.capacityThreshold,
                 cost[col] * boundRange(newbound, domain.col_lower_[col], domain:feastol(), domain:variableType(col)))
             self.isPropagated = false
         end
@@ -1649,7 +1665,7 @@ function ObjectivePropagation:updateActivityUbChange(col, oldbound, newbound)
         self:debugCheckObjectiveLower()
 
         if newbound > oldbound then
-            self.capacityThreshold = math_max(self.capacityThreshold,
+            self.capacityThreshold = stdmax(self.capacityThreshold,
                 -cost[col] * boundRange(domain.col_upper_[col], domain.col_lower_[col], domain:feastol(),
                     domain:variableType(col)))
         elseif self.numInfObjLower == 0 and self.objectiveLower:gt(domain.mipsolver.mipdata_.upper_limit) then
@@ -1721,6 +1737,7 @@ function ObjectivePropagation:propagate()
         while true do
             local numBoundChanges = 0
             for i = 0, numPartitions - 1 do
+                if i % 16 == 15 then H.tick() end -- (the port's yield point)
                 local contributionTree = ObjectiveContributionTree.new(self, i)
                 local worst = contributionTree:first()
                 if worst ~= -1 then
@@ -1784,6 +1801,7 @@ function ObjectivePropagation:propagate()
 
             local numObjNzs = objNonzeros.n
             for i = objFunc:getCliquePartitionStarts()[numPartitions], numObjNzs - 1 do
+                if i % 32 == 31 then H.tick() end -- (the port's yield point)
                 local col = objNonzeros[i]
 
                 if cost[col] > 0 then
@@ -2083,7 +2101,12 @@ function HighsDomain:adjustedUb(col, boundVal)
         bound = HighsCDouble.floor(boundVal + self:feastol()):double()
         accept = bound < col_upper_[col] and col_upper_[col] - bound > 1000.0 * self:feastol() * math_abs(bound)
     else
-        if HighsCDouble.abs(boundVal - col_lower_[col]):le(self:epsilon()) then
+        -- With an infinite bound (or boundVal) C++'s HighsCDouble difference
+        -- is a NaN or an infinity and `<= epsilon` is false; that case is
+        -- taken first, so that no NaN is compared (the game's Lua compares a
+        -- NaN as true).
+        if H.isfinite(col_lower_[col]) and H.isfinite(boundVal:double()) and
+            HighsCDouble.abs(boundVal - col_lower_[col]):le(self:epsilon()) then
             bound = col_lower_[col]
         else
             bound = boundVal:double()
@@ -2095,7 +2118,7 @@ function HighsDomain:adjustedUb(col, boundVal)
             if col_lower_[col] ~= -kHighsInf then
                 relativeImprove = relativeImprove / (col_upper_[col] - col_lower_[col])
             else
-                relativeImprove = relativeImprove / math_max(math_abs(col_upper_[col]), math_abs(bound))
+                relativeImprove = relativeImprove / stdmax(math_abs(col_upper_[col]), math_abs(bound))
             end
             accept = relativeImprove >= 0.3
         else
@@ -2116,7 +2139,9 @@ function HighsDomain:adjustedLb(col, boundVal)
         bound = HighsCDouble.ceil(boundVal - self:feastol()):double()
         accept = bound > col_lower_[col] and bound - col_lower_[col] > 1000.0 * self:feastol() * math_abs(bound)
     else
-        if HighsCDouble.abs(col_upper_[col] - boundVal):le(self:epsilon()) then
+        -- (an infinite bound: as in adjustedUb, decided without a NaN)
+        if H.isfinite(col_upper_[col]) and H.isfinite(boundVal:double()) and
+            HighsCDouble.abs(col_upper_[col] - boundVal):le(self:epsilon()) then
             bound = col_upper_[col]
         else
             bound = boundVal:double()
@@ -2128,7 +2153,7 @@ function HighsDomain:adjustedLb(col, boundVal)
             if col_upper_[col] ~= kHighsInf then
                 relativeImprove = relativeImprove / (col_upper_[col] - col_lower_[col])
             else
-                relativeImprove = relativeImprove / math_max(math_abs(col_lower_[col]), math_abs(bound))
+                relativeImprove = relativeImprove / stdmax(math_abs(col_lower_[col]), math_abs(bound))
             end
             accept = relativeImprove >= 0.3
         else
@@ -2143,6 +2168,11 @@ end
 --                            double Rupper, const HighsCDouble& minactivity, HighsInt ninfmin,
 --                            HighsDomainChange* boundchgs) const
 -- Rindex, Rvalue from position Roffset; boundchgs written from position boundchgsOffset
+---@param Rlen integer
+---@param Rupper number
+---@param minactivity HighsCDouble
+---@param ninfmin integer
+---@return integer
 function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity, ninfmin, boundchgs, Roffset,
                                        boundchgsOffset)
     Roffset = Roffset or 0
@@ -2151,7 +2181,10 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
     local numchgs = 0
     for i = 0, Rlen - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local col = Rindex[Roffset + i]
+        ---@type number
         local val = Rvalue[Roffset + i]
         local minresact
         local actcontribution = activityContributionMin(val, col_lower_[col], col_upper_[col])
@@ -2189,6 +2222,11 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
     return numchgs
 end
 
+---@param Rlen integer
+---@param Rlower number
+---@param maxactivity HighsCDouble
+---@param ninfmax integer
+---@return integer
 function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity, ninfmax, boundchgs, Roffset,
                                        boundchgsOffset)
     Roffset = Roffset or 0
@@ -2197,7 +2235,10 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
     local col_lower_, col_upper_ = self.col_lower_, self.col_upper_
     local numchgs = 0
     for i = 0, Rlen - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local col = Rindex[Roffset + i]
+        ---@type number
         local val = Rvalue[Roffset + i]
         local maxresact
         local actcontribution = activityContributionMax(val, col_lower_[col], col_upper_[col])
@@ -2243,7 +2284,7 @@ function HighsDomain:updateThresholdLbChange(col, newbound, val, threshold)
 
         -- the new threshold is now the maximum of the new threshold and the current
         -- one
-        threshold = math_max(threshold, thresholdNew, self:feastol())
+        threshold = stdmax(stdmax(threshold, thresholdNew), self:feastol())
     end
     return threshold
 end
@@ -2254,7 +2295,7 @@ function HighsDomain:updateThresholdUbChange(col, newbound, val, threshold)
 
         -- the new threshold is now the maximum of the new threshold and the current
         -- one
-        threshold = math_max(threshold, thresholdNew, self:feastol())
+        threshold = stdmax(stdmax(threshold, thresholdNew), self:feastol())
     end
     return threshold
 end
@@ -2264,6 +2305,7 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
     local a_start, a_index, a_value = mip.a_matrix_.start_, mip.a_matrix_.index_, mip.a_matrix_.value_
     local start = a_start[col]
     local end_ = a_start[col + 1]
+    ---@type HighsCDouble[], HighsCDouble[]
     local activitymin_, activitymax_ = self.activitymin_, self.activitymax_
     local activitymininf_, activitymaxinf_ = self.activitymininf_, self.activitymaxinf_
     local capacityThreshold_ = self.capacityThreshold_
@@ -2277,6 +2319,8 @@ function HighsDomain:updateActivityLbChange(col, oldbound, newbound)
     local trackRedundancy = newbound > oldbound and self:getDualFixProbingActive()
 
     for i = start, end_ - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local row = a_index[i]
         if a_value[i] > 0 then
             local deltamin
@@ -2386,6 +2430,7 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
     local a_start, a_index, a_value = mip.a_matrix_.start_, mip.a_matrix_.index_, mip.a_matrix_.value_
     local start = a_start[col]
     local end_ = a_start[col + 1]
+    ---@type HighsCDouble[], HighsCDouble[]
     local activitymin_, activitymax_ = self.activitymin_, self.activitymax_
     local activitymininf_, activitymaxinf_ = self.activitymininf_, self.activitymaxinf_
     local capacityThreshold_ = self.capacityThreshold_
@@ -2399,6 +2444,8 @@ function HighsDomain:updateActivityUbChange(col, oldbound, newbound)
     local trackRedundancy = newbound < oldbound and self:getDualFixProbingActive()
 
     for i = start, end_ - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local row = a_index[i]
         if a_value[i] > 0 then
             local deltamax
@@ -2512,13 +2559,15 @@ function HighsDomain:recomputeCapacityThreshold(row)
 
     capacityThreshold_[row] = -self:feastol()
     for i = start, end_ - 1 do
+        yieldWork = yieldWork + 1
+        if yieldWork >= 128 then yieldWork = 0; H.tick() end -- (the port's yield point)
         local col = mipdata_.ARindex_[i]
 
         if col_upper_[col] ~= col_lower_[col] then
             local threshold = math_abs(mipdata_.ARvalue_[i]) *
                 boundRange(col_upper_[col], col_lower_[col], self:feastol(), self:variableType(col))
 
-            capacityThreshold_[row] = math_max(capacityThreshold_[row], threshold, self:feastol())
+            capacityThreshold_[row] = stdmax(stdmax(capacityThreshold_[row], threshold), self:feastol())
         end
     end
 end
@@ -2585,6 +2634,7 @@ function HighsDomain:computeRowActivities()
 
     local mipdata_ = mipsolver.mipdata_
     for i = 0, numRow - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local start = mipdata_.ARstart_[i]
         local end_ = mipdata_.ARstart_[i + 1]
 
@@ -2982,6 +3032,7 @@ function HighsDomain:propagate()
     local changedbounds = {}
 
     while havePropagationRows() do
+        H.tick() -- (the port's yield point)
         if self.objProp_:isActive() then self.objProp_:propagate() end
 
         local numConflictPools = self.conflictPoolPropagation.n
@@ -2990,7 +3041,10 @@ function HighsDomain:propagate()
             while conflictprop.propagateConflictInds_.n ~= 0 do
                 propagateinds, conflictprop.propagateConflictInds_ = conflictprop.propagateConflictInds_, propagateinds
 
-                for k = 0, propagateinds.n - 1 do conflictprop:propagateConflict(propagateinds[k]) end
+                for k = 0, propagateinds.n - 1 do
+                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
+                    conflictprop:propagateConflict(propagateinds[k])
+                end
 
                 vecClear(propagateinds)
             end
@@ -3039,9 +3093,13 @@ function HighsDomain:propagate()
                     if recomputeCapThreshold then self:recomputeCapacityThreshold(i) end
                 end
 
-                for k = 0, numproprows - 1 do propagateIndex(k) end
+                for k = 0, numproprows - 1 do
+                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
+                    propagateIndex(k)
+                end
 
                 for k = 0, numproprows - 1 do
+                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
                     local i = propagateinds[k]
 
                     if propRowNumChangedBounds_[k].first ~= 0 then
@@ -3049,6 +3107,7 @@ function HighsDomain:propagate()
                         local end_ = start + propRowNumChangedBounds_[k].first
                         local j = start
                         while j ~= end_ and not self.infeasible_ do
+                            if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
                             self:changeBound(changedbounds[j], Reason.modelRowUpper(i))
                             j = j + 1
                         end
@@ -3060,6 +3119,7 @@ function HighsDomain:propagate()
                         local end_ = start + propRowNumChangedBounds_[k].second
                         local j = start
                         while j ~= end_ and not self.infeasible_ do
+                            if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
                             self:changeBound(changedbounds[j], Reason.modelRowLower(i))
                             j = j + 1
                         end
@@ -3104,9 +3164,13 @@ function HighsDomain:propagate()
                         cutpoolprop:recomputeCapacityThreshold(i)
                     end
 
-                    for k = 0, numproprows - 1 do propagateIndex(k) end
+                    for k = 0, numproprows - 1 do
+                        if k % 16 == 15 then H.tick() end -- (the port's yield point)
+                        propagateIndex(k)
+                    end
 
                     for k = 0, numproprows - 1 do
+                        if k % 16 == 15 then H.tick() end -- (the port's yield point)
                         local i = propagateinds[k]
                         if propRowNumChangedBounds_[k].first ~= 0 then
                             cutpoolprop.cutpool:resetAge(i, mipdata_:parallelLockActive())
@@ -3114,6 +3178,7 @@ function HighsDomain:propagate()
                             local end_ = start + propRowNumChangedBounds_[k].first
                             local j = start
                             while j ~= end_ and not self.infeasible_ do
+                                if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
                                 self:changeBound(changedbounds[j], Reason.cut(cutpool, i))
                                 j = j + 1
                             end
@@ -4173,7 +4238,7 @@ function ConflictSet:explainInfeasibilityGeq(inds, vals, len, rhs, maxAct, off)
     sortRange(resolveBuffer, 0, resolveBuffer.n, resolveCandidateLess)
 
     -- compute the lower bound of M that is necessary
-    local Mupper = rhs - math_max(10.0, math_abs(rhs)) * localdom:feastol()
+    local Mupper = rhs - stdmax(10.0, math_abs(rhs)) * localdom:feastol()
 
     return self:resolveLinearGeq(maxAct, Mupper, vals, off)
 end
@@ -4225,7 +4290,7 @@ function ConflictSet:explainInfeasibilityLeq(inds, vals, len, rhs, minAct, off)
     sortRange(resolveBuffer, 0, resolveBuffer.n, resolveCandidateLess)
 
     -- compute the lower bound of M that is necessary
-    local Mlower = rhs + math_max(10.0, math_abs(rhs)) * localdom:feastol()
+    local Mlower = rhs + stdmax(10.0, math_abs(rhs)) * localdom:feastol()
 
     return self:resolveLinearLeq(minAct, Mlower, vals, off)
 end
@@ -4394,9 +4459,9 @@ function ConflictSet.insertIntoFrontier(frontier, locdomchg)
     local elem, inserted = frontier:insert(locdomchg)
     if not inserted then
         if locdomchg.domchg.boundtype == kLower then
-            elem.domchg.boundval = math_max(elem.domchg.boundval, locdomchg.domchg.boundval)
+            elem.domchg.boundval = stdmax(elem.domchg.boundval, locdomchg.domchg.boundval)
         else
-            elem.domchg.boundval = math_min(elem.domchg.boundval, locdomchg.domchg.boundval)
+            elem.domchg.boundval = stdmin(elem.domchg.boundval, locdomchg.domchg.boundval)
         end
     end
     return elem, inserted
@@ -4432,12 +4497,14 @@ function ConflictSet:resolveDepth(frontier, depthLevel, stopSize, pseudocost, mi
     local numResolved = 0
 
     while self:queueSize() > stopSize or (self:queueSize() > 0 and numResolved < minResolve) do
+        H.tick() -- (the port's yield point)
         local pos = self:popQueue()
         if self:explainBoundChange(frontier, pos) then
             numResolved = numResolved + 1
             frontier:erase(pos)
             local resolvedDomainChanges = self.resolvedDomainChanges
             for r = 0, resolvedDomainChanges.n - 1 do
+                if r % 32 == 31 then H.tick() end -- (the port's yield point)
                 local i = resolvedDomainChanges[r]
                 local elem, inserted = ConflictSet.insertIntoFrontier(frontier, i)
                 if inserted then

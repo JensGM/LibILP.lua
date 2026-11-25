@@ -56,8 +56,8 @@
 -- the line is not OK and the file is rejected with an error status.
 --
 -- The functions that only write a report (reportLp and its parts,
--- reportMatrix, analyseLp, reportPresolveReductions) do nothing: the port has
--- no output.
+-- reportMatrix, analyseLp) do nothing: the port has no output.
+-- reportPresolveReductions logs its line through highsLogUser, as in HiGHS.
 local H = LibILP.highs
 
 local HighsStatus = H.HighsStatus
@@ -185,7 +185,11 @@ function H.assessCosts(options, ml_col_os, index_collection, cost, has_infinite_
             usr_col = k
         end
         if not (index_collection.is_mask_ and maskOff(index_collection.mask_[local_col])) then
-            if cost[usr_col] >= infinite_cost then
+            -- (a NaN cost: both C++ comparisons are false and it is left as it
+            -- is; tested first, as the game's Lua compares a NaN as true)
+            if H.isnan(cost[usr_col]) then
+                -- left as it is
+            elseif cost[usr_col] >= infinite_cost then
                 num_infinite_cost = num_infinite_cost + 1
                 cost[usr_col] = kHighsInf
             elseif cost[usr_col] <= -infinite_cost then
@@ -246,7 +250,12 @@ function H.assessBounds(options, type, ml_ix_os, index_collection, lower, upper,
         end
         ml_ix = ml_ix_os + local_ix
         if not (index_collection.is_mask_ and maskOff(index_collection.mask_[local_ix])) then
-            if not highs_isInfinity(-lower[usr_ix]) then
+            -- A NaN bound: every C++ comparison with it below is false, so it
+            -- is left as it is and is not "< infinite_bound", which is an
+            -- error. The game's Lua compares a NaN as true, so those answers
+            -- are given here before any comparison.
+            local lower_nan, upper_nan = H.isnan(lower[usr_ix]), H.isnan(upper[usr_ix])
+            if not lower_nan and not highs_isInfinity(-lower[usr_ix]) then
                 -- Check whether a finite lower bound will be treated as -Infinity
                 local infinite_lower_bound = lower[usr_ix] <= -infinite_bound
                 if infinite_lower_bound then
@@ -254,7 +263,7 @@ function H.assessBounds(options, type, ml_ix_os, index_collection, lower, upper,
                     num_infinite_lower_bound = num_infinite_lower_bound + 1
                 end
             end
-            if not highs_isInfinity(upper[usr_ix]) then
+            if not upper_nan and not highs_isInfinity(upper[usr_ix]) then
                 -- Check whether a finite upper bound will be treated as Infinity
                 local infinite_upper_bound = upper[usr_ix] >= infinite_bound
                 if infinite_upper_bound then
@@ -263,7 +272,7 @@ function H.assessBounds(options, type, ml_ix_os, index_collection, lower, upper,
                 end
             end
             -- Check that the lower bound does not exceed the upper bound
-            local legalLowerUpperBound = lower[usr_ix] <= upper[usr_ix]
+            local legalLowerUpperBound = not lower_nan and not upper_nan and lower[usr_ix] <= upper[usr_ix]
             if integrality then
                 -- Legal for semi-variables to have inconsistent bounds
                 if integrality[usr_ix] == HighsVarType.kSemiContinuous or
@@ -278,10 +287,10 @@ function H.assessBounds(options, type, ml_ix_os, index_collection, lower, upper,
             -- Highs::model_.assess in Highs::run cannot yield a warning.
 
             -- Check that the lower bound is not as much as +Infinity
-            local legalLowerBound = lower[usr_ix] < infinite_bound
+            local legalLowerBound = not lower_nan and lower[usr_ix] < infinite_bound
             if not legalLowerBound then error_found = true end
             -- Check that the upper bound is not as little as -Infinity
-            local legalUpperBound = upper[usr_ix] > -infinite_bound
+            local legalUpperBound = not upper_nan and upper[usr_ix] > -infinite_bound
             if not legalUpperBound then error_found = true end
         end
     end
@@ -817,6 +826,7 @@ function H.equilibrationScaleMatrix(options, lp, use_scale_strategy)
     for search_count = 0, 5 do
         -- Find column scale, prepare row data
         for iCol = 0, numCol - 1 do
+            if iCol % 64 == 63 then H.tick() end -- (the port's yield point)
             -- For column scale (find)
             local col_min_value = finite_infinity
             local col_max_value = 1 / finite_infinity
@@ -888,6 +898,7 @@ function H.equilibrationScaleMatrix(options, lp, use_scale_strategy)
     vecAssign(row_min_value, numRow, finite_infinity)
     vecAssign(row_max_value, numRow, 1 / finite_infinity)
     for iCol = 0, numCol - 1 do
+        if iCol % 64 == 63 then H.tick() end -- (the port's yield point)
         local original_col_min_value = finite_infinity
         local original_col_max_value = 1 / finite_infinity
         local col_min_value = finite_infinity
@@ -2390,6 +2401,7 @@ function H.calculateRowValuesQuad(lp, col_value, row_value, report_row)
     for row = 0, lp.num_row_ - 1 do row_value_quad[row] = HighsCDouble.new(0.0) end
     local term = HighsCDouble.new(0.0)
     for col = 0, lp.num_col_ - 1 do
+        if col % 64 == 63 then H.tick() end -- (the port's yield point)
         for i = start_[col], start_[col + 1] - 1 do
             local row = index_[i]
             -- row_value_quad[row] += static_cast<HighsCDouble>(col_value[col]) * lp.a_matrix_.value_[i];
@@ -2430,8 +2442,49 @@ function H.isMatrixDataNull(log_options, usr_matrix_start, usr_matrix_index, usr
     return null_data
 end
 
--- (only a report)
-function H.reportPresolveReductions(log_options, presolve_status, lp, presolved_lp) end
+function H.reportPresolveReductions(log_options, presolve_status, lp, presolved_lp)
+    local HighsPresolveStatus = H.HighsPresolveStatus
+    local num_col_from = lp.num_col_
+    local num_row_from = lp.num_row_
+    local num_nz_from = lp:numNz()
+    local num_col_to = 0
+    local num_row_to = 0
+    local num_nz_to = 0
+    local message = ""
+
+    if presolve_status == HighsPresolveStatus.kNotPresolved or presolve_status == HighsPresolveStatus.kInfeasible or
+        presolve_status == HighsPresolveStatus.kUnboundedOrInfeasible then
+        return
+    elseif presolve_status == HighsPresolveStatus.kNotReduced then
+        num_col_to = num_col_from
+        num_row_to = num_row_from
+        num_nz_to = num_nz_from
+        message = "- Not reduced"
+    elseif presolve_status == HighsPresolveStatus.kReduced or presolve_status == HighsPresolveStatus.kTimeout then
+        num_col_to = presolved_lp.num_col_
+        num_row_to = presolved_lp.num_row_
+        num_nz_to = presolved_lp:numNz()
+        message = presolve_status == HighsPresolveStatus.kTimeout and "- Timeout" or ""
+    elseif presolve_status == HighsPresolveStatus.kReducedToEmpty then
+        num_col_to = 0
+        num_row_to = 0
+        num_nz_to = 0
+        message = "- Reduced to empty"
+    else
+        -- kOutOfMemory, kException or kMatrixValueError
+        return
+    end
+    local nz_sign_char = "-"
+    local delta_nz = num_nz_from - num_nz_to
+    if num_nz_to > num_nz_from then
+        delta_nz = -delta_nz
+        nz_sign_char = "+"
+    end
+    H.highsLogUser(log_options, H.HighsLogType.kInfo,
+        "Presolve reductions: rows %d(-%d); columns %d(-%d); nonzeros %d(%s%d) %s\n",
+        num_row_to, (num_row_from - num_row_to), num_col_to,
+        (num_col_from - num_col_to), num_nz_to, nz_sign_char, delta_nz, message)
+end
 
 function H.isLessInfeasibleDSECandidate(log_options, lp)
     local max_col_num_en = -1

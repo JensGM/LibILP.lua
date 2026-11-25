@@ -26,13 +26,11 @@ local math_abs, math_sqrt, math_frexp, math_ldexp = math.abs, math.sqrt, math.fr
 local huge = math.huge
 
 -- std::max and std::min, which differ from math.max and math.min when one argument is nan
-local function math_max(a, b) if a < b then return b end return a end
-local function math_min(a, b) if b < a then return b end return a end
+local math_max, math_min = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 local setmetatable = setmetatable
 
-local function isfinite(x) return x == x and x ~= huge and x ~= -huge end
-local function isinf(x) return x == huge or x == -huge end
-local function isnan(x) return x ~= x end
+-- (NaN-safe in the game: util/HighsVec)
+local isfinite, isinf, isnan = H.isfinite, H.isinf, H.isnan
 
 -- dst = std::move(src), where dst is a table that others hold
 local function moveInto(dst, src)
@@ -428,6 +426,7 @@ function PreprocessScaling:apply(model)
         -- infinity norm of columns
         local norm_cols = vecNew(n, 0)
         for col = 0, n - 1 do
+            if col % 64 == 63 then H.tick() end -- (the port's yield point)
             for el = start_[col], start_[col + 1] - 1 do
                 local row = index_[el]
                 local value = value_[el]
@@ -470,6 +469,7 @@ function PreprocessScaling:apply(model)
         -- infinity norm of rows
         local norm_rows = vecNew(m, 0)
         for col = 0, n - 1 do
+            if col % 64 == 63 then H.tick() end -- (the port's yield point)
             for el = start_[col], start_[col + 1] - 1 do
                 local row = index_[el]
                 local value = value_[el]

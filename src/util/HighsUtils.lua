@@ -158,6 +158,7 @@ function H.highsSparseTranspose(numRow, numCol, Astart, Aindex, Avalue, ARstart,
     for i = 1, numRow do ARstart[i] = ARstart[i - 1] + iwork[i - 1] end
     for i = 0, numRow - 1 do iwork[i] = ARstart[i] end
     for iCol = 0, numCol - 1 do
+        if iCol % 128 == 127 then H.tick() end -- (the port's yield point)
         for k = Astart[iCol], Astart[iCol + 1] - 1 do
             local iRow = Aindex[k]
             local iPut = iwork[iRow]
@@ -313,6 +314,9 @@ end
 
 -- Logical check of double being +Infinity
 function H.highs_isInfinity(val)
+    -- (a NaN is not: C++'s `>=` is false; tested first, as the game's Lua
+    -- compares a NaN as true)
+    if H.isnan(val) then return false end
     if val >= H.kHighsInf then return true end
     return false
 end
@@ -341,7 +345,9 @@ function H.initialiseValueDistribution(distribution_name, value_name, min_value_
         local log_ratio = math_log(max_value_limit / min_value_limit)
         local log_base_value_limit = math_log(base_value_limit)
         -- the assignment to a HighsInt truncates
-        num_count = math_floor(log_ratio / log_base_value_limit + 1)
+        -- (towards zero: the quotient is negative when base_value_limit < 1)
+        num_count = log_ratio / log_base_value_limit + 1
+        if num_count >= 0 then num_count = math_floor(num_count) else num_count = -math_floor(-num_count) end
     end
     vecAssign(value_distribution.count_, num_count + 1, 0)
     vecAssign(value_distribution.limit_, num_count, 0)
@@ -636,5 +642,10 @@ function H.infeasibility(lower, value, upper, tolerance)
     return infeasibility, residual
 end
 
--- There are no exceptions to handle: an out-of-memory error cannot be caught in the port
-function H.handleExceptionIsOom(log_options, source, exception) return false end
+-- The port has no exceptions: `exception` is the text of what(), from the few
+-- places that report one as a value (solveLpIpx). An out-of-memory error cannot
+-- be caught in the port, so it is never std::bad_alloc.
+function H.handleExceptionIsOom(log_options, source, exception)
+    H.highsLogUser(log_options, H.HighsLogType.kError, "Exception %s in %s\n", tostring(exception), source)
+    return false
+end

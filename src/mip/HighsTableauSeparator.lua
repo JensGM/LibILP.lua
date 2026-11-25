@@ -5,11 +5,10 @@
 -- variables.
 --
 -- Differences in form:
---   - pdqsort and pdqsort_branchless are a stable sort: the orders of the
---     first two sorts are total (they end on a hash); the last one
---     (FractionalInteger::operator<, by score) keeps fractional variables
---     of equal score in the order they had, where pdqsort_branchless leaves
---     them in an order of its own.
+--   - pdqsort and pdqsort_branchless are HiGHS's own (H.pdqsort,
+--     H.pdqsort_branchless, in Lua so that a long sort can give the frame
+--     back): fractional variables of equal score
+--     (FractionalInteger::operator<) end in HiGHS's order.
 --   - HighsHashHelpers::hash(numTries + basisIndex) hashes an int64_t:
 --     HighsHashHelpers.hash_u64 of its two halves.
 --   - mipdata_.debugSolution.checkRowAggregation is not called: it does
@@ -23,9 +22,9 @@ local kHighsInf = H.kHighsInf
 local HighsStatus = H.HighsStatus
 local hash_u64 = H.HighsHashHelpers.hash_u64
 local fractionality = H.fractionality
-local math_abs, math_min, math_max, math_floor = math.abs, math.min, math.max, math.floor
+local math_abs, math_min, math_floor = math.abs, math.min, math.floor
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable = setmetatable
-local table_sort = table.sort
 
 local TWO32 = 4294967296
 
@@ -65,17 +64,6 @@ function HighsTableauSeparator.new(mipsolver)
     return setmetatable(self, HighsTableauSeparator)
 end
 
--- a stable sort of v[0 .. v.n - 1] by less
-local function stableSort(v, less)
-    local list = {}
-    for i = 0, v.n - 1 do list[i + 1] = { v[i], i } end
-    table_sort(list, function(a, b)
-        if less(a[1], b[1]) then return true end
-        if less(b[1], a[1]) then return false end
-        return a[2] < b[2]
-    end)
-    for i = 0, v.n - 1 do v[i] = list[i + 1][1] end
-end
 
 -- std::make_pair(score, hash(numTries + basisIndex)): hi, lo of the hash
 local function hashOf(x)
@@ -149,8 +137,8 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
         local numTries = self.numTries
         if edgeWt then
             -- printf("choosing %ld/%zu with DSE weights\n", maxTries, fractionalBasisvars.size());
-            stableSort(fractionalBasisvars, function(fracint1, fracint2)
-                local score1 = fracint1.fractionality * (1.0 - fracint1.fractionality) / edgeWt[fracint1.basisIndex]
+            H.pdqsort(fractionalBasisvars, 0, fractionalBasisvars.n, function(fracint1, fracint2)
+                local score1 =fracint1.fractionality * (1.0 - fracint1.fractionality) / edgeWt[fracint1.basisIndex]
                 local score2 = fracint2.fractionality * (1.0 - fracint2.fractionality) / edgeWt[fracint2.basisIndex]
                 local h1hi, h1lo = hashOf(numTries + fracint1.basisIndex)
                 local h2hi, h2lo = hashOf(numTries + fracint2.basisIndex)
@@ -158,7 +146,7 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
             end)
         else
             -- printf("choosing %ld/%zu without DSE weights\n", maxTries, fractionalBasisvars.size());
-            stableSort(fractionalBasisvars, function(fracint1, fracint2)
+            H.pdqsort(fractionalBasisvars, 0, fractionalBasisvars.n, function(fracint1, fracint2)
                 local h1hi, h1lo = hashOf(numTries + fracint1.basisIndex)
                 local h2hi, h2lo = hashOf(numTries + fracint2.basisIndex)
                 return pairGreater(fracint1.fractionality, h1hi, h1lo, fracint2.fractionality, h2hi, h2lo)
@@ -174,6 +162,7 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
     self.numTries = self.numTries + fractionalBasisvars.n
 
     for k = 0, fractionalBasisvars.n - 1 do
+        H.tick() -- (the port's yield point)
         local fracvar = fractionalBasisvars[k]
         -- (a `continue` of the C++ loop is the end of this block)
         if lpSolver:getBasisInverseRowSparse(fracvar.basisIndex, rowEpBuffer) == HighsStatus.kOk then
@@ -189,8 +178,8 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
 
                     local scaledWeight = maxAbsRowVal * math_abs(weight)
                     if not (scaledWeight <= feastol) then
-                        minWeight = math_min(minWeight, scaledWeight)
-                        maxWeight = math_max(maxWeight, scaledWeight)
+                        minWeight = stdmin(minWeight, scaledWeight)
+                        maxWeight = stdmax(maxWeight, scaledWeight)
                         fracvar.row_ep_norm2 = fracvar.row_ep_norm2 + scaledWeight * scaledWeight
                         vecPush(fracvar.row_ep, { first = row, second = weight })
                     end
@@ -218,13 +207,14 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
 
     if fractionalBasisvars.n == 0 then return end
 
-    stableSort(fractionalBasisvars, FractionalInteger.lt)
+    H.pdqsort_branchless(fractionalBasisvars, 0, fractionalBasisvars.n, FractionalInteger.lt)
     local bestScore = -1.0
 
     local numCuts = cutpool:getNumCuts()
     local bestScoreFac = { [0] = 0.0025, 0.01 }
 
     for k = 0, fractionalBasisvars.n - 1 do
+        H.tick() -- (the port's yield point)
         local fracvar = fractionalBasisvars[k]
         if cutpool:getNumCuts() - numCuts >= 1000 then break end
 
@@ -252,8 +242,8 @@ function HighsTableauSeparator:separateLpSolution(lpRelaxation, lpAggregator, tr
                 local minAbsVal = kHighsInf
                 for i = 0, len - 1 do
                     if baseRowInds[i] < mip:numCol() then
-                        maxAbsVal = math_max(math_abs(baseRowVals[i]), maxAbsVal)
-                        minAbsVal = math_min(math_abs(baseRowVals[i]), minAbsVal)
+                        maxAbsVal = stdmax(math_abs(baseRowVals[i]), maxAbsVal)
+                        minAbsVal = stdmin(math_abs(baseRowVals[i]), minAbsVal)
                     end
                 end
                 if maxAbsVal / minAbsVal > 1e6 then

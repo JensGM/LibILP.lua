@@ -41,15 +41,15 @@ end
 
 -- Not in the C: C's fmax and fmin, which return the other argument when one is NaN.
 function basiclu.fmax(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if H.isnan(a) then return b end
+    if H.isnan(b) then return a end
     if a >= b then return a end
     return b
 end
 
 function basiclu.fmin(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if H.isnan(a) then return b end
+    if H.isnan(b) then return a end
     if a <= b then return a end
     return b
 end

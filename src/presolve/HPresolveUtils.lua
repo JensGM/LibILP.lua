@@ -18,6 +18,7 @@ local H = LibILP.highs
 
 local kHighsInf = H.kHighsInf
 local math_abs, math_max, math_ceil, math_floor = math.abs, math.max, math.ceil, math.floor
+local stdmax = H.stdmax
 
 -- std::numeric_limits<double>::epsilon()
 local kDoubleEpsilon = 2.220446049250313e-16
@@ -40,47 +41,14 @@ function PresolveProbingScope:close()
     self.cliquetable_ = nil
 end
 
--- Port-only: sorts the entries first .. last - 1 of a zero-based vector with
--- a "less" function, stably (a merge sort). HiGHS uses pdqsort, which is not
--- stable: entries that compare equal may come out in another order.
+-- pdqsort(v.begin() + first, v.begin() + last, less) for the presolve rules:
+-- HiGHS's own pdqsort (H.pdqsort), so that entries that compare equal end in
+-- the order they end in in HiGHS. (Where the C++ sorts numbers with the
+-- default std::less, the rule passes `a < b`: equal numbers cannot be told
+-- apart, so the partition used does not matter.)
 function H.HPresolveSort(v, first, last, less)
-    local n = last - first
-    if n < 2 then return end
-    local a, b = {}, {}
-    for i = 0, n - 1 do a[i] = v[first + i] end
-    local width = 1
-    while width < n do
-        local lo = 0
-        while lo < n do
-            local mid = math.min(lo + width, n)
-            local hi = math.min(lo + 2 * width, n)
-            local i, j, k = lo, mid, lo
-            while i < mid and j < hi do
-                if less(a[j], a[i]) then
-                    b[k] = a[j]
-                    j = j + 1
-                else
-                    b[k] = a[i]
-                    i = i + 1
-                end
-                k = k + 1
-            end
-            while i < mid do
-                b[k] = a[i]
-                i = i + 1
-                k = k + 1
-            end
-            while j < hi do
-                b[k] = a[j]
-                j = j + 1
-                k = k + 1
-            end
-            lo = hi
-        end
-        a, b = b, a
-        width = width * 2
-    end
-    for i = 0, n - 1 do v[first + i] = a[i] end
+    if last - first < 2 then return end
+    H.pdqsort(v, first, last, less)
 end
 
 -- Port-only: where the rule files meet parts of HPresolve that the C++ keeps
@@ -144,7 +112,7 @@ function H.computeSingletonRowBounds(val, rowLower, rowUpper, colLower, colUpper
 
     -- use either the primal feasibility tolerance for the bound constraint or
     -- for the singleton row including scaling, whichever is tighter.
-    local boundTol = math_max(primalFeastol / math_max(1.0, math_abs(val)), kDoubleEpsilon)
+    local boundTol = stdmax(primalFeastol / stdmax(1.0, math_abs(val)), kDoubleEpsilon)
 
     lowerTightened = newColLower > colLower + boundTol
     upperTightened = newColUpper < colUpper - boundTol
@@ -176,7 +144,7 @@ function H.computeSingletonRowBounds(val, rowLower, rowUpper, colLower, colUpper
         -- set the bound to one of the values. To heuristically get rid of numerical
         -- errors we choose the bound that was not tightened, or the midpoint if
         -- both where tightened.
-        if ub < lb or (ub > lb and (ub - lb) * math_max(math_abs(val), maxAbsColVal) <= primalFeastol) then
+        if ub < lb or (ub > lb and (ub - lb) * stdmax(math_abs(val), maxAbsColVal) <= primalFeastol) then
             if lowerTightened and upperTightened then
                 ub = 0.5 * (ub + lb)
                 lb = ub

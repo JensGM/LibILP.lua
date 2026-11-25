@@ -31,10 +31,9 @@ local math_abs = math.abs
 local huge = math.huge
 
 -- std::max and std::min, which differ from math.max and math.min when one argument is nan
-local function math_max(a, b) if a < b then return b end return a end
-local function math_min(a, b) if b < a then return b end return a end
+local math_max, math_min = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 
-local function isfinite(x) return x == x and x ~= huge and x ~= -huge end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
 local function need(name)
     local found = H[name]
@@ -101,6 +100,7 @@ function Model:init(lp, Q)
     local A_ = self.A_
     local n, m, offset = need("fillInIpxData")(lp, self.c_, self.lower_, self.upper_, A_.start_, A_.index_,
         A_.value_, self.b_, self.constraints_)
+    H.tick() -- (the port's yield point; also between the steps below)
     self.n_, self.m_, self.offset_ = n, m, offset
     self.rhs_orig_ = vecCopy(self.b_)
     self.constraints_orig_ = vecCopy(self.constraints_)
@@ -116,14 +116,20 @@ function Model:init(lp, Q)
     A_.num_col_ = self.n_
     A_.num_row_ = self.m_
 
+    H.tick()
     self:preprocess()
+    H.tick()
 
     self:nzBounds()
+    H.tick()
     self:computeNorms()
+    H.tick()
 
     -- double transpose to sort indices of each column
     self.A_:ensureRowwise()
+    H.tick()
     self.A_:ensureColwise()
+    H.tick()
 
     if self:checkData() ~= 0 then return Hipo.kErrorModel end
 

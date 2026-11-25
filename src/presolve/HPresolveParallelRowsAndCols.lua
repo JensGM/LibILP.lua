@@ -59,6 +59,7 @@ function HPresolve:detectParallelRowsAndCols(postsolve_stack)
 
     -- Step 1: Determine scales for rows and columns
     for i = 0, nnz - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         if Avalue[i] ~= 0.0 then
             if colsize[Acol[i]] == 1 then
                 colMaxFirst[Acol[i]] = Avalue[i]
@@ -94,6 +95,7 @@ function HPresolve:detectParallelRowsAndCols(postsolve_stack)
     -- Step 2: Compute hash values for rows and columns excluding singleton
     -- columns
     for i = 0, nnz - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         if Avalue[i] ~= 0.0 then
             if colsize[Acol[i]] == 1 then
                 colHashHi[Acol[i]] = 0
@@ -115,6 +117,7 @@ function HPresolve:detectParallelRowsAndCols(postsolve_stack)
     local buckets = {}
 
     for i = 0, model.num_col_ - 1 do
+        if i % 32 == 31 then H.tick() end -- (the port's yield point)
         -- (`continue` in the C++ is a break out of this repeat ... until true block)
         repeat
             if colDeleted[i] then break end
@@ -492,6 +495,7 @@ function HPresolve:detectParallelRowsAndCols(postsolve_stack)
     end)
 
     for rowIndex = 0, model.num_row_ - 1 do
+        if rowIndex % 32 == 31 then H.tick() end -- (the port's yield point)
         local i = rowOrder[rowIndex]
         -- (`continue` in the C++ is a break out of this repeat ... until true block)
         repeat

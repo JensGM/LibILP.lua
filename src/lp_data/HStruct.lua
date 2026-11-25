@@ -125,17 +125,22 @@ end)
 
 -- std::unordered_map<std::string, int> name2index is a plain Lua table from
 -- name to index: name2index[name] is nil where the C++ find() gives end().
+-- Its number of entries is kept in num_name_, so that size() is constant
+-- time as in C++: every method that adds a name or erases one (form,
+-- hasDuplicate, addNameFindsDuplicate, updateFindsDuplicate in
+-- lp_data/HighsLp.lua, clear here) keeps it up to date; whoever replaces
+-- name2index directly must call clear() instead.
 local HighsNameHash = struct("HighsNameHash", function(self)
     self.name2index = {}
+    self.num_name_ = 0
 end)
 
-function HighsNameHash:size()
-    local count = 0
-    for _ in pairs(self.name2index) do count = count + 1 end
-    return count
-end
+function HighsNameHash:size() return self.num_name_ end
 
-function HighsNameHash:clear() self.name2index = {} end
+function HighsNameHash:clear()
+    self.name2index = {}
+    self.num_name_ = 0
+end
 
 struct("HighsPresolveRuleLog", function(self)
     self.call = 0

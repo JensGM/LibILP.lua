@@ -115,7 +115,7 @@ local function ratiotest_twopass(runtime, p, rowmove, relaxed, alphastart)
     end
 
     -- fmax
-    if result.alpha ~= result.alpha then
+    if H.isnan(result.alpha) then
         result.alpha = 0.0
     else
         result.alpha = fmax(result.alpha, 0.0)

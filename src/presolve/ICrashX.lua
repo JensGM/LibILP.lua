@@ -23,9 +23,10 @@ local H = LibILP.highs
 local vec, vecNew, vecPush, vecAssign, vecResize = H.vec, H.vecNew, H.vecPush, H.vecAssign, H.vecResize
 local HighsCDouble = H.HighsCDouble
 local kHighsInf = H.kHighsInf
-local math_abs, math_min, math_max = math.abs, math.min, math.max
+local math_abs = math.abs
+local stdmin, stdmax = H.stdmin, H.stdmax
 
-local function isfinite(x) return x == x and x ~= kHighsInf and x ~= -kHighsInf end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
 local function need(value, name)
     if value == nil then H.notPorted(name) end
@@ -90,7 +91,7 @@ function H.callCrossover(options, lp, highs_basis, highs_solution, model_status,
     -- the primal onto the bound or zero the dual, whichever is the
     -- smaller relative change.
     local cost_scale = 1.0
-    for k = 0, objective.n - 1 do cost_scale = math_max(cost_scale, math_abs(objective[k])) end
+    for k = 0, objective.n - 1 do cost_scale = stdmax(cost_scale, math_abs(objective[k])) end
     local num_snapped = 0
     local num_dual_zeroed = 0
     local sum_snapped = 0
@@ -129,7 +130,7 @@ function H.callCrossover(options, lp, highs_basis, highs_solution, model_status,
     end
 
     for i = 0, lp.num_col_ - 1 do
-        x[i] = math_min(math_max(highs_solution.col_value[i], col_lb[i]), col_ub[i])
+        x[i] = stdmin(stdmax(highs_solution.col_value[i], col_lb[i]), col_ub[i])
     end
     if use_duals then
         vecAssign(z, num_col, 0.0)
@@ -179,7 +180,7 @@ function H.callCrossover(options, lp, highs_basis, highs_solution, model_status,
         for i = lp.num_col_, num_col - 1 do
             local row = Ai[Ap[i]]
             local value = activity[row]:double()
-            x[i] = math_min(math_max(value, col_lb[i]), col_ub[i])
+            x[i] = stdmin(stdmax(value, col_lb[i]), col_ub[i])
             if use_duals then
                 x[i], z[i] = complement(x[i], z[i], col_lb[i], col_ub[i])
                 y[row] = z[i]
@@ -199,7 +200,7 @@ function H.callCrossover(options, lp, highs_basis, highs_solution, model_status,
             slack[i] = 0.0
         elseif kind == "<" then
             -- slack in [0, inf), reduced cost -y
-            slack[i] = math_max(slack[i], 0.0)
+            slack[i] = stdmax(slack[i], 0.0)
             if use_duals then
                 local dual = -y[i]
                 slack[i], dual = complement(slack[i], dual, 0.0, kHighsInf)
@@ -207,7 +208,7 @@ function H.callCrossover(options, lp, highs_basis, highs_solution, model_status,
             end
         elseif kind == ">" then
             -- slack in (-inf, 0], reduced cost -y
-            slack[i] = math_min(slack[i], 0.0)
+            slack[i] = stdmin(slack[i], 0.0)
             if use_duals then
                 local dual = -y[i]
                 slack[i], dual = complement(slack[i], dual, -kHighsInf, 0.0)

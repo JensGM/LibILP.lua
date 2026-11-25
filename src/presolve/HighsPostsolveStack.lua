@@ -39,7 +39,8 @@ local vec, vecNew, vecPush, vecResize, vecCopy, vecClear = H.vec, H.vecNew, H.ve
 local HighsCDouble = H.HighsCDouble
 local HighsBasisStatus = H.HighsBasisStatus
 local kHighsInf = H.kHighsInf
-local math_abs, math_min, math_max, math_floor, math_ceil = math.abs, math.min, math.max, math.floor, math.ceil
+local math_abs, math_floor, math_ceil = math.abs, math.floor, math.ceil
+local stdmin, stdmax = H.stdmin, H.stdmax
 local setmetatable, type, pairs, rawget = setmetatable, type, pairs, rawget
 local table_sort = table.sort
 
@@ -56,11 +57,9 @@ local function fractionality(x)
     return (H.fractionality(x))
 end
 
-local function isfinite(x)
-    return x == x and x ~= kHighsInf and x ~= -kHighsInf
-end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
-local function isnan(x) return x ~= x end
+local isnan = H.isnan
 
 
 --------------------------------------------------------------------------
@@ -816,6 +815,7 @@ function HighsPostsolveStack:undo(options, solution, basis, numReductions, repor
     -- now undo the changes
     local reductions = self.reductions
     for i = reductions.n, numReductions + 1, -1 do
+        if i % 32 == 0 then H.tick() end -- (the port's yield point)
         -- (the report of report_col is dropped: no output)
         local kind = reductions[i - 1].first
         if kind == ReductionType.kLinearTransform then
@@ -1467,7 +1467,7 @@ function DuplicateColumn.undo(self, options, solution, basis)
     if colLower ~= -kHighsInf then
         solution.col_value[col] = colLower
     else
-        solution.col_value[col] = math_min(0.0, colUpper)
+        solution.col_value[col] = stdmin(0.0, colUpper)
     end
     -- Determine a prospective value for col_value[duplicateCol]
     solution.col_value[duplicateCol] =
@@ -1813,7 +1813,7 @@ function DuplicateColumn.undoFix(self, options, solution, mergeValue)
                 end
             else
                 -- y is free, so use x_v = max(0, x_lo)
-                setXValue(math_max(0.0, x_lo))
+                setXValue(stdmax(0.0, x_lo))
             end
         else -- scale < 0
             -- V-ay is in [V-a(y_l), V-a(y_u)] == [v_m_a_ylo, v_m_a_yup]
@@ -1841,7 +1841,7 @@ function DuplicateColumn.undoFix(self, options, solution, mergeValue)
                 end
             else
                 -- y is free, so use x_v = max(0, x_lo)
-                setXValue(math_max(0.0, x_lo))
+                setXValue(stdmax(0.0, x_lo))
             end
         end
     end
@@ -1970,11 +1970,11 @@ function HighsPostsolveStack.undoFourierMotzkinBlock(steps, options, solution, b
                 local rhs_lower = direction > 0 and row.header.rowLower or row.header.rowUpper
                 if direction * rhs_upper ~= kHighsInf then
                     local bound = ((rhs_upper - sum) / aij):double()
-                    upperBound = math_min(upperBound, bound)
+                    upperBound = stdmin(upperBound, bound)
                 end
                 if direction * rhs_lower ~= -kHighsInf then
                     local bound = ((rhs_lower - sum) / aij):double()
-                    lowerBound = math_max(lowerBound, bound)
+                    lowerBound = stdmax(lowerBound, bound)
                 end
             end
             return lowerBound, upperBound
@@ -2217,13 +2217,10 @@ function HighsPostsolveStack.undoFourierMotzkinBlock(steps, options, solution, b
                     minusUpperSlack[m], step.minusRows[m].entries, m, true, candidates)
             end
         end
-        -- sort descending by non-basic support count (pdqsort in the
-        -- original, which leaves the order of equal counts unspecified:
-        -- here equal counts keep the order they were collected in)
-        table_sort(candidates, function(a, b)
-            if a[1] ~= b[1] then return a[1] > b[1] end
-            return a[4] < b[4]
-        end)
+        -- sort descending by non-basic support count: HiGHS's own pdqsort
+        -- (H.pdqsort, on the one-based list from 1), so equal counts end in
+        -- HiGHS's order, and a long sort can give the frame back
+        H.pdqsort(candidates, 1, #candidates + 1, function(a, b) return a[1] > b[1] end)
         for k = 1, #candidates do
             local cand = candidates[k]
             local parentIndex = cand[2]
@@ -2278,22 +2275,28 @@ function ZeroObjSingletonContinuousCol.undo(self, options, rowValues, solution, 
     else
         -- Determine whether the column can be at its lower or upper bound
         -- with the row between its bound basic
-        local act_with_col_at_lower = (act + coef * lb):double()
-        local act_with_col_at_upper = (act + coef * ub):double()
-        if act_with_col_at_lower >= origRowLower - primal_tol and act_with_col_at_lower <= origRowUpper + primal_tol then
+        -- HighsCDouble arithmetic with an infinite bound gives C++ a NaN here
+        -- (two_sum of an infinity), and every comparison with it is false.
+        -- The game's Lua compares a NaN as true, so nil stands for that NaN
+        -- and is tested first.
+        local act_with_col_at_lower = H.isfinite(lb) and (act + coef * lb):double() or nil
+        local act_with_col_at_upper = H.isfinite(ub) and (act + coef * ub):double() or nil
+        if act_with_col_at_lower and act_with_col_at_lower >= origRowLower - primal_tol and
+            act_with_col_at_lower <= origRowUpper + primal_tol then
             col_at_lower = true
-        elseif act_with_col_at_upper >= origRowLower - primal_tol and
+        elseif act_with_col_at_upper and act_with_col_at_upper >= origRowLower - primal_tol and
             act_with_col_at_upper <= origRowUpper + primal_tol then
             col_at_upper = true
         else
             -- Otherwise, there will be a column value for which the row is at a bound
-            local col_value_for_lower = ((origRowLower - act) / coef):double()
-            local col_value_for_upper = ((origRowUpper - act) / coef):double()
-            if col_value_for_lower >= lb - primal_tol and col_value_for_lower <= ub + primal_tol then
+            local col_value_for_lower = H.isfinite(origRowLower) and ((origRowLower - act) / coef):double() or nil
+            local col_value_for_upper = H.isfinite(origRowUpper) and ((origRowUpper - act) / coef):double() or nil
+            if col_value_for_lower and col_value_for_lower >= lb - primal_tol and col_value_for_lower <= ub + primal_tol then
                 -- Can set column basic at this value
                 col_value = col_value_for_lower
                 row_at_lower = true
-            elseif col_value_for_upper >= lb - primal_tol and col_value_for_upper <= ub + primal_tol then
+            elseif col_value_for_upper and col_value_for_upper >= lb - primal_tol and
+                col_value_for_upper <= ub + primal_tol then
                 col_value = col_value_for_upper
                 row_at_upper = true
             end

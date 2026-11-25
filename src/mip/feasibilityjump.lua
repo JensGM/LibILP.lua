@@ -30,7 +30,8 @@ local H = LibILP.highs
 local vec, vecNew, vecPush, vecPop, vecResize, vecClear = H.vec, H.vecNew, H.vecPush, H.vecPop, H.vecResize, H.vecClear
 local mullo32 = H.u64.mullo32
 local bxor, band, bor, rshift, lshift = bit.bxor, bit.band, bit.bor, bit.rshift, bit.lshift
-local math_abs, math_max, math_min, math_floor, math_ceil = math.abs, math.max, math.min, math.floor, math.ceil
+local math_abs, math_min, math_floor, math_ceil = math.abs, math.min, math.floor, math.ceil
+local stdmax = H.stdmax
 local setmetatable = setmetatable
 
 local TWO32 = 4294967296
@@ -57,7 +58,7 @@ local Equal, Lte, Gte = 0, 1, 2
 local Continuous, Integer = 0, 1
 local Terminate = 0
 
-local function isfinite(x) return x == x and x ~= inf and x ~= -inf end
+local isfinite = H.isfinite -- (NaN-safe in the game: util/HighsVec)
 
 --------------------------------------------------------------------------
 -- std::mt19937
@@ -138,9 +139,9 @@ function Constraint:score(lhs)
     if self.sense == Equal then
         return -math_abs(lhs - self.rhs)
     elseif self.sense == Lte then
-        return -(math_max(0., lhs - self.rhs))
+        return -(stdmax(0., lhs - self.rhs))
     else
-        return -(math_max(0., self.rhs - lhs))
+        return -(stdmax(0., self.rhs - lhs))
     end
 end
 
@@ -281,11 +282,17 @@ function Problem:resetIncumbent(initialValues)
     -- Reset the constraint LHSs and the violatedConstraints list.
     local violatedConstraints = self.violatedConstraints
     vecClear(violatedConstraints)
+    local work = 0 -- (the port's yield point: every 64 rows or 1024 nonzeros)
     for cIdx = 0, constraints.n - 1 do
         local cstr = constraints[cIdx]
 
         cstr.incumbentLhs = 0.0
         local coeffs = cstr.coeffs
+        work = work + 16 + coeffs.n
+        if work >= 1024 then
+            work = 0
+            H.tick()
+        end
         for k = 0, coeffs.n - 1 do
             local vc = coeffs[k]
             cstr.incumbentLhs = cstr.incumbentLhs + vc.coeff * incumbentAssignment[vc.idx]
@@ -313,6 +320,7 @@ function Problem:setValue(varIdx, newValue, f)
     local violatedConstraints = self.violatedConstraints
     local violationTolerance = self.violationTolerance
     local dt = 0
+    local steps = 0 -- (inner passes since the last yield point, over all constraints)
     local oldValue = self.incumbentAssignment[varIdx]
     local delta = (newValue - oldValue)
     self.incumbentAssignment[varIdx] = newValue
@@ -351,6 +359,8 @@ function Problem:setValue(varIdx, newValue, f)
         local cstrCoeffs = cstr.coeffs
         dt = dt + cstrCoeffs.n
         for kk = 0, cstrCoeffs.n - 1 do
+            steps = steps + 1
+            if steps % 16 == 0 then H.tick() end -- (the port's yield point; before m is filled)
             local varCoeff = cstrCoeffs[kk]
             if varCoeff.idx ~= varIdx then
                 local m = lhsModification
@@ -374,7 +384,7 @@ local function modifyMove(mod, problem, move)
     local oldScoreTerm = c.weight * (c:score(oldModifiedLhs) - c:score(mod.oldLhs))
     local newModifiedLhs = mod.newLhs + mod.coeff * (move.value - incumbent)
     local newScoreTerm = c.weight * (c:score(newModifiedLhs) - c:score(mod.newLhs))
-    move.score = move.score + newScoreTerm - oldScoreTerm
+    move.score = move.score + (newScoreTerm - oldScoreTerm) -- (move.score += newScoreTerm - oldScoreTerm)
 end
 fj.modifyMove = modifyMove
 
@@ -421,6 +431,7 @@ function JumpMove:updateValue(problem, varIdx)
     local constraintBounds = {}
     local cells = var.coeffs
     for k = 0, cells.n - 1 do
+        if k % 512 == 511 then H.tick() end -- (the port's yield point: a long column)
         local cell = cells[k]
         local constraint = problem.constraints[cell.idx]
 
@@ -475,13 +486,10 @@ function JumpMove:updateValue(problem, varIdx)
     if isfinite(lower) then vecPush(bestShiftBuffer, { first = lower, second = 0 }) end
     if isfinite(upper) then vecPush(bestShiftBuffer, { first = upper, second = 0 }) end
     -- std::sort(bestShiftBuffer.begin(), bestShiftBuffer.end()): equal pairs
-    -- are interchangeable, so any sort gives the same sequence
-    do
-        local list = {}
-        for i = 0, bestShiftBuffer.n - 1 do list[i + 1] = bestShiftBuffer[i] end
-        table.sort(list, pairLess)
-        for i = 0, bestShiftBuffer.n - 1 do bestShiftBuffer[i] = list[i + 1] end
-    end
+    -- are interchangeable, so any sort gives the same sequence; it is
+    -- libstdc++'s algorithm all the same (H.std_sort, in Lua so that a long
+    -- sort can give the frame back)
+    H.std_sort(bestShiftBuffer, 0, bestShiftBuffer.n, pairLess)
 
     -- We only care about relative scores, so can pick an arbitrary start level
     local currentScore = 0.0
@@ -599,6 +607,7 @@ function FeasibilityJumpSolver:solve(initialValues, callback)
     local num_logging_lines_since_header = 0
     local step = 0
     while step < INT_MAX do
+        H.tick() -- (the port's yield point)
         if self:user_terminate(callback, nil) then break end
 
         if step % kLoggingFrequency == 0 and self.totalEffort > self.effortAtLastLogging + self.kMinEffortToLogging then
@@ -618,7 +627,7 @@ function FeasibilityJumpSolver:solve(initialValues, callback)
 
         if problem.violatedConstraints.n == 0 and problem.incumbentObjective < self.bestObjective then
             local relative_objective_improvement = (self.bestObjective - problem.incumbentObjective) /
-                math_max(1.0, math_abs(problem.incumbentObjective))
+                stdmax(1.0, math_abs(problem.incumbentObjective))
             if relative_objective_improvement > self.kMinRelativeObjectiveImprovement then
                 self.effortAtLastImprovement = self.totalEffort
                 self.bestObjective = problem.incumbentObjective
@@ -652,7 +661,15 @@ function FeasibilityJumpSolver:init(initialValues)
 
     -- Reset the variable scores.
     vecClear(self.goodVarsSet)
-    for i = 0, problem.vars.n - 1 do self:resetMoves(i) end
+    local work = 0 -- (the port's yield point: every 64 columns or 1024 nonzeros)
+    for i = 0, problem.vars.n - 1 do
+        work = work + 16 + problem.vars[i].coeffs.n
+        if work >= 1024 then
+            work = 0
+            H.tick()
+        end
+        self:resetMoves(i)
+    end
 end
 
 function FeasibilityJumpSolver:selectVariable()
@@ -723,6 +740,7 @@ function FeasibilityJumpSolver:updateWeights()
 
         dt = dt + problem.vars.n
         for varIdx = 0, problem.vars.n - 1 do
+            if varIdx % 256 == 255 then H.tick() end -- (the port's yield point)
             self:forEachMove(varIdx, function(move)
                 -- -= to align objective minimization with score maximization
                 move.score = move.score - weightUpdateIncrement * problem.vars[varIdx].objectiveCoeff *
@@ -732,6 +750,7 @@ function FeasibilityJumpSolver:updateWeights()
     else
         local violatedConstraints = problem.violatedConstraints
         for k = 0, violatedConstraints.n - 1 do
+            if k % 16 == 15 then H.tick() end -- (the port's yield point)
             local cIdx = violatedConstraints[k]
             local constraint = problem.constraints[cIdx]
             constraint.weight = constraint.weight + weightUpdateIncrement
@@ -740,6 +759,7 @@ function FeasibilityJumpSolver:updateWeights()
             local coeffs = constraint.coeffs
             dt = dt + coeffs.n
             for kk = 0, coeffs.n - 1 do
+                if kk % 128 == 127 then H.tick() end -- (the port's yield point: a long row)
                 local cell = coeffs[kk]
                 self:forEachMove(cell.idx, function(move)
                     local candidateLhs = constraint.incumbentLhs +
@@ -765,7 +785,10 @@ function FeasibilityJumpSolver:updateWeights()
         end
         dt = dt + problem.constraints.n
 
-        for i = 0, problem.vars.n - 1 do self:resetMoves(i) end
+        for i = 0, problem.vars.n - 1 do
+            if i % 64 == 63 then H.tick() end -- (the port's yield point)
+            self:resetMoves(i)
+        end
     end
 
     self.totalEffort = self.totalEffort + dt
@@ -840,6 +863,7 @@ function FeasibilityJumpSolver:resetMoves(varIdx)
 
         local cells = var.coeffs
         for k = 0, cells.n - 1 do
+            if k % 512 == 511 then H.tick() end -- (the port's yield point: a long column)
             local cell = cells[k]
             local constraint = problem.constraints[cell.idx]
             local candidateLhs = constraint.incumbentLhs +

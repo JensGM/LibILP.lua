@@ -22,8 +22,8 @@ local INFINITY = math.huge
 
 -- C's fmin: a NaN argument is ignored
 local function fmin(a, b)
-    if a ~= a then return b end
-    if b ~= b then return a end
+    if H.isnan(a) then return b end
+    if H.isnan(b) then return a end
     if a < b then return a end
     return b
 end

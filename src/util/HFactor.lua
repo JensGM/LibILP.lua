@@ -1097,6 +1097,7 @@ function HFactor:buildSimple()
     vecResize(iwork, iwork_dim + 1, 0)
     vecAssign(iwork, iwork_dim + 1, 0)
     for iCol = 0, num_basic - 1 do
+        if iCol % 128 == 127 then H.tick() end -- (the port's yield point)
         local iMat = basic_index[iCol]
         local iRow = -1
         local pivot_type = kPivotIllegal
@@ -1993,6 +1994,7 @@ function HFactor:buildFinish()
     for i = 0, num_row - 1 do iwork[i] = lr_start[i] end
     iwork.n = num_row
     for i = 0, num_row - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         local index = l_pivot_index[i]
         for k = l_start[i], l_start[i + 1] - 1 do
             local iRow = l_pivot_lookup[l_index[k]]
@@ -2037,6 +2039,7 @@ function HFactor:buildFinish()
     -- NB ur_lastp initialised here!
     vecSet(ur_lastp, ur_start)
     for i = 0, num_row - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         local index = u_pivot_index[i]
         for k = u_start[i], u_last_p[i] - 1 do
             local iRow = u_pivot_lookup[u_index[k]]

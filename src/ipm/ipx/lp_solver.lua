@@ -26,7 +26,7 @@ local abs, sqrt, huge = math.abs, math.sqrt, math.huge
 local INFINITY = huge
 local vec, vecNew, vecResize, vecClear = H.vec, H.vecNew, H.vecResize, H.vecClear
 local min, isfinite = Ipx.min, Ipx.isfinite
-local function isinf(x) return x == huge or x == -huge end
+local isinf = H.isinf -- (NaN-safe in the game: util/HighsVec)
 
 local LpSolver = {}
 LpSolver.__index = LpSolver
@@ -113,6 +113,7 @@ function LpSolver:Solve()
     control_:hLog() -- (IPX version 1.0)
 
     self:InteriorPointSolve()
+    if control_.exception_ then return info_.status end -- (an exception: see basiclu_wrapper.lua)
 
     local run_crossover_on = control_:run_crossover() == 1
     local run_crossover_choose = control_:run_crossover() == -1
@@ -240,7 +241,9 @@ function LpSolver:CrossoverFromStartingPoint(x_start, slack_start, y_start, z_st
     end
 
     -- Construct starting basis.
-    self.basis_ = Ipx.Basis.new(self.control_, model_)
+    local basis = Ipx.Basis.new(self.control_, model_)
+    if self.control_.exception_ then return self.info_.status end -- (new Basis threw: see basiclu_wrapper.lua)
+    self.basis_ = basis
     if self.control_:crash_basis() ~= 0 then
         -- Take columns in the following order of priority:
         -- - free columns
@@ -399,6 +402,7 @@ function LpSolver:InteriorPointSolve()
     if control_:run_crossover() ~= 0 then iterate_:start_crossover_tol(control_:start_crossover_tol()) end
 
     self:RunIPM()
+    if control_.exception_ then return end -- (an exception: see basiclu_wrapper.lua)
 
     local info_ = self.info_
     iterate_:Postprocess()
@@ -438,6 +442,7 @@ function LpSolver:RunIPM()
         if info_.status_ipm ~= H.IPX_STATUS_not_run then return end
     end
     self:BuildStartingBasis()
+    if self.control_.exception_ then return end -- (an exception: see basiclu_wrapper.lua)
     if info_.status_ipm ~= H.IPX_STATUS_not_run or (info_.centring_tried ~= 0 and info_.centring_tried ~= false) then
         return
     end
@@ -547,7 +552,9 @@ function LpSolver:BuildStartingBasis()
         return
     end
     control_:hLog() -- (Constructing starting basis...)
-    self.basis_ = Ipx.Basis.new(control_, self.model_)
+    local basis = Ipx.Basis.new(control_, self.model_)
+    if control_.exception_ then return end -- (new Basis threw: see basiclu_wrapper.lua)
+    self.basis_ = basis
     Ipx.StartingBasis(self.iterate_, self.basis_, info_)
     if info_.errflag == H.IPX_ERROR_user_interrupt then
         info_.errflag = 0

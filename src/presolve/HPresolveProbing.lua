@@ -3,9 +3,9 @@
 --
 -- Methods of HPresolve (src/presolve/HPresolve.lua, which loads first).
 -- computeProbingScore(col) returns the two members of the std::pair.
--- The profiling scope and the probing log (which reads the timer) are
--- dropped; the time limit is checked through this->timer when there is one,
--- as HPresolve.lua keeps it (nil: no time limit, as for a solve without one).
+-- The profiling scope is dropped; the time limit and the probing log read
+-- this->timer, the field `timer` that HPresolve:setInputMip sets (without one
+-- the clock reads 0).
 -- The PresolveProbingScope is closed on every exit. The binaries and the
 -- lifting table are sorted stably where HiGHS uses pdqsort (both orders are
 -- total). liftingOpportunities, a std::unordered_map, is walked in increasing
@@ -133,9 +133,41 @@ local function runProbing(self, postsolve_stack)
             end
         end
 
-        -- Set up logging for probing (the log is dropped)
+        -- Set up logging for probing
+        local silent = self:silentLog()
         local iBin = -1
         local iBin_probed = -1
+        local num_binary = binaries.n
+        local timer = self.timer
+        local tt = timer ~= nil and timer:read() or 0
+        local tt0 = tt
+        local log_tt = tt0
+        local log_iBin_probed = iBin_probed
+        local function probingLog()
+            if silent or options.timeless_log then return end
+            -- Ensure that enough time has elapsed, and at least on binary
+            -- has been probed
+            local log_tt_interval = 5.0
+            if tt > log_tt + log_tt_interval and iBin_probed > log_iBin_probed then
+                -- Get the average rate from the start of probing
+                local rate0 = (tt - tt0) / iBin_probed
+                -- Get the average rate since last logging
+                local dl_iBin_probed = iBin_probed - log_iBin_probed
+                local rate1 = (tt - log_tt) / dl_iBin_probed
+                -- Assess the time for probing based on the greater rate
+                local rate = H.stdmax(rate0, rate1)
+                local rate_str = " (rate " .. H.highsTimeToString(1e3 * rate) .. "/ms"
+                local expected_probing_finish_time = tt + rate * (num_binary - iBin_probed)
+                local expected_probing_finish_time_str = " => expected probing finish time " ..
+                    H.highsTimeSecondToString(expected_probing_finish_time) .. ")"
+                local time_str = H.highsTimeSecondToString(tt)
+                H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+                    "   Considered %d / %d binaries; %d probed %s%s %s\n", iBin, num_binary, iBin_probed,
+                    rate_str, expected_probing_finish_time_str, time_str)
+                log_tt = tt
+                log_iBin_probed = iBin_probed
+            end
+        end
 
         local dualFixProbingEnabled = self.allow_rule_[H.kPresolveRuleDualFixProbing] and not mipsolver.submip
         if dualFixProbingEnabled then domain:getDualFixProbingPropagation():recomputeLocks() end
@@ -151,15 +183,17 @@ local function runProbing(self, postsolve_stack)
                 -- Count the binaries probed
                 iBin_probed = iBin_probed + 1
 
-                -- Check for timeout
-                local timer = self.timer
-                if timer ~= nil then
-                    local tt = timer:read()
-                    if tt > options.time_limit then
-                        -- (the "Time limit reached in probing" user log line is dropped)
-                        return Result.kStopped
-                    end
+                -- Check for timeout (no timer: the clock reads 0)
+                tt = timer ~= nil and timer:read() or 0
+                if tt > options.time_limit then
+                    H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+                        "Time limit reached in probing: consider not using probing by setting option " ..
+                        "presolve_rule_off to 2^%-d = %d\n", H.kPresolveRuleProbing, 2 ^ H.kPresolveRuleProbing)
+                    return Result.kStopped
                 end
+
+                -- Possibly log probing
+                probingLog()
 
                 local tightenLimits = (self.numProbed - oldNumProbed) >= 2500
 

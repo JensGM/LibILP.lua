@@ -13,8 +13,8 @@
 --     hashed as three 32-bit words. The pair keys of adjacency and arcToBin
 --     are { first = , second = } and hash as in HiGHS, so the two tables are
 --     iterated in HiGHS's order.
---   - pdqsort of potentialNeighbours by degree is a stable sort: neighbours of
---     equal degree stay in the order of the adjacency table.
+--   - pdqsort of potentialNeighbours by degree is H.pdqsort: neighbours of
+--     equal degree end in HiGHS's order.
 --   - CliqueVar(col, bool) takes the boolean as 0 or 1; the clique and the
 --     cut are passed as vectors where the C++ passes pointers to their data.
 local H = LibILP.highs
@@ -24,6 +24,7 @@ local HighsHashTable = H.HighsHashTable
 local hash_words = H.HighsHashHelpers.hash_words
 local kHighsInf = H.kHighsInf
 local math_min, math_max = math.min, math.max
+local stdmin = H.stdmin
 local band, bor = bit.band, bit.bor
 local setmetatable = setmetatable
 local table_sort = table.sort
@@ -254,16 +255,7 @@ function HighsMachineSchedSeparator:findSingleMachineScheduleClique(vals, inds, 
         local col = arc.second
         if col == largestDegreeCol then vecPush(potentialNeighbours, arc.first) end
     end
-    do
-        -- pdqsort by degrees[c1] > degrees[c2]: a stable sort here
-        local list = {}
-        for i = 0, potentialNeighbours.n - 1 do list[i + 1] = { potentialNeighbours[i], i } end
-        table_sort(list, function(a, b)
-            if degrees[a[1]] ~= degrees[b[1]] then return degrees[a[1]] > degrees[b[1]] end
-            return a[2] < b[2]
-        end)
-        for i = 0, potentialNeighbours.n - 1 do potentialNeighbours[i] = list[i + 1][1] end
-    end
+    H.pdqsort(potentialNeighbours, 0, potentialNeighbours.n, function(c1, c2) return degrees[c1] > degrees[c2] end)
 
     local neighbours = vec()
     vecPush(neighbours, largestDegreeCol)
@@ -293,10 +285,10 @@ function HighsMachineSchedSeparator:findSingleMachineScheduleClique(vals, inds, 
                 local neighbour = neighbours[i]
                 local fromArc = adjacency:find({ first = col, second = neighbour })
                 local toArc = adjacency:find({ first = neighbour, second = col })
-                minProcessingTime = math_min(minProcessingTime, fromArc.value_.p)
-                processingTimes[i] = math_min(processingTimes[i], toArc.value_.p)
+                minProcessingTime = stdmin(minProcessingTime, fromArc.value_.p)
+                processingTimes[i] = stdmin(processingTimes[i], toArc.value_.p)
             end
-            releaseDate = math_min(globaldom.col_lower_[col], releaseDate)
+            releaseDate = stdmin(globaldom.col_lower_[col], releaseDate)
             processingTimes[neighbours.n] = minProcessingTime
             vecPush(neighbours, col)
         end

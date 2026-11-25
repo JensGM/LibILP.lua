@@ -295,7 +295,10 @@ function HighsGFkSolve:fromCSC(k, Aval, Aindex, Astart, numRow, kNumRhs)
     vecResize(self.Aprev, nnz)
     vecResize(self.ARleft, nnz)
     vecResize(self.ARright, nnz)
-    for pos = 0, nnz - 1 do self:link(pos) end
+    for pos = 0, nnz - 1 do
+        if pos % 128 == 127 then H.tick() end -- (the port's yield point)
+        self:link(pos)
+    end
 end
 
 -- template <unsigned int k, int kNumRhs = 1, typename T>
@@ -333,6 +336,7 @@ function HighsGFkSolve:solve(k, reportSolution, kNumRhs)
     local numPivot = 0
 
     while pqueue.n ~= 0 do
+        H.tick() -- (the port's yield point)
         local top = pqueue[0]
         local oldColSize, pivotCol = top.first, top.second
         heapPop(pqueue, cmpPrio)
@@ -480,6 +484,7 @@ function HighsGFkSolve:solve(k, reportSolution, kNumRhs)
     local performedBasisSwap
     repeat
         performedBasisSwap = false
+        H.tick() -- (the port's yield point)
 
         for rhsIndex = 0, kNumRhs - 1 do vecClear(solution[rhsIndex]) end
 

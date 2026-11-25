@@ -664,6 +664,11 @@ function HighsHashHelpers.double_hash_code(val)
     -- representation but are power of two multiples of the golden ratio and
     -- therefore irrational, which we do not expect in non-artificial input
     -- data.
+    -- A NaN or infinite value (a NaN in the model): glibc's frexp gives
+    -- exponent 0 and the cast of the non-finite mantissa is undefined in C++
+    -- (0 on x86-64), so the code is 0; without this the bit operations below
+    -- would be given a NaN.
+    if not H.isfinite(val) then return 0 end
     local hashbits, exponent = math.frexp(val * 0.61803398874989484)
 
     -- some extra casts to be more verbose about what is happening.

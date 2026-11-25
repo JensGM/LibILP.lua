@@ -241,6 +241,7 @@ local function partition_right_branchless(v, begin, end_, comp)
         local num_l, num_r, start_l, start_r = 0, 0, 0, 0
 
         while first < last do
+            H.tick() -- (the port's yield point: once per block of comparisons)
             -- Fill up offset blocks with elements that are on the wrong side.
             -- First we determine how much elements are considered for each offset block.
             local num_unknown = last - first
@@ -351,7 +352,10 @@ local function partition_right(v, begin, end_, comp)
     -- Keep swapping pairs of elements that are on the wrong side of the pivot. Previously
     -- swapped pairs guard the searches, which is why the first iteration is special-cased
     -- above.
+    local swaps = 0 -- (for the port's yield point: a comparator may be costly)
     while first < last do
+        swaps = swaps + 1
+        if swaps % 32 == 0 then H.tick() end -- (the port's yield point)
         v[first], v[last] = v[last], v[first]
         repeat first = first + 1 until not comp(v[first], pivot)
         repeat last = last - 1 until comp(v[last], pivot)
@@ -385,7 +389,10 @@ local function partition_left(v, begin, end_, comp)
         repeat first = first + 1 until comp(pivot, v[first])
     end
 
+    local swaps = 0 -- (for the port's yield point: a comparator may be costly)
     while first < last do
+        swaps = swaps + 1
+        if swaps % 32 == 0 then H.tick() end -- (the port's yield point)
         v[first], v[last] = v[last], v[first]
         repeat last = last - 1 until not comp(pivot, v[last])
         repeat first = first + 1 until comp(pivot, v[first])
@@ -448,6 +455,7 @@ end
 local function sort_heap(v, first, last, comp)
     while last - first > 1 do
         last = last - 1
+        if last % 256 == 0 then H.tick() end -- (the port's yield point)
         local value = v[last]
         v[last] = v[first]
         adjust_heap(v, first, 0, last - first, value, comp)
@@ -469,6 +477,7 @@ local function pdqsort_loop(v, begin, end_, comp, bad_allowed, leftmost, branchl
             end
             return
         end
+        H.tick() -- (the port's yield point: once per partition, a pass over `size` elements)
 
         -- Choose pivot as median of 3 or pseudomedian of 9.
         local s2 = math_floor(size / 2)
@@ -576,3 +585,124 @@ function H.pdqsort_branchless(v, first, last, comp)
     if comp == nil then comp = less end
     pdqsort_loop(v, first, last, comp, log2(last - first), true, true)
 end
+
+--------------------------------------------------------------------------
+-- The sorts of GNU libstdc++ (bits/stl_algo.h, bits/stl_heap.h), for where
+-- HiGHS calls the standard library instead of pdqsort. Their order of ties
+-- is that of libstdc++ (HiGHS on Linux); comp as above, `<` when left out.
+--
+--   std::sort(v.begin() + first, v.begin() + last, comp)        H.std_sort(v, first, last, comp)
+--   std::partial_sort(v.begin() + first, v.begin() + middle,
+--                     v.begin() + last, comp)                   H.std_partial_sort(v, first, middle, last, comp)
+--   std::make_heap / std::sort_heap(v.begin() + first, ...)     H.std_make_heap(v, first, last, comp), H.std_sort_heap
+--------------------------------------------------------------------------
+local kStdSortThreshold = 16 -- _S_threshold
+
+-- std::__move_median_to_first
+local function move_median_to_first(v, result, a, b, c, comp)
+    local pick
+    if comp(v[a], v[b]) then
+        if comp(v[b], v[c]) then
+            pick = b
+        elseif comp(v[a], v[c]) then
+            pick = c
+        else
+            pick = a
+        end
+    elseif comp(v[a], v[c]) then
+        pick = a
+    elseif comp(v[b], v[c]) then
+        pick = c
+    else
+        pick = b
+    end
+    v[result], v[pick] = v[pick], v[result]
+end
+
+-- std::__unguarded_partition, the pivot at position pivot
+local function unguarded_partition(v, first, last, pivot, comp)
+    while true do
+        while comp(v[first], v[pivot]) do first = first + 1 end
+        last = last - 1
+        while comp(v[pivot], v[last]) do last = last - 1 end
+        if not (first < last) then return first end
+        v[first], v[last] = v[last], v[first]
+        first = first + 1
+    end
+end
+
+-- std::__introsort_loop
+local function introsort_loop(v, first, last, depth_limit, comp)
+    while last - first > kStdSortThreshold do
+        H.tick() -- (the port's yield point: once per partition)
+        if depth_limit == 0 then
+            -- std::__partial_sort(first, last, last): make_heap, then sort_heap
+            make_heap(v, first, last, comp)
+            sort_heap(v, first, last, comp)
+            return
+        end
+        depth_limit = depth_limit - 1
+        local mid = first + math_floor((last - first) / 2)
+        move_median_to_first(v, first, first + 1, mid, last - 1, comp)
+        local cut = unguarded_partition(v, first + 1, last, first, comp)
+        introsort_loop(v, cut, last, depth_limit, comp)
+        last = cut
+    end
+end
+
+-- std::__unguarded_linear_insert
+local function std_unguarded_linear_insert(v, last, comp)
+    local val = v[last]
+    local next = last - 1
+    while comp(val, v[next]) do
+        v[last] = v[next]
+        last = next
+        next = next - 1
+    end
+    v[last] = val
+end
+
+-- std::__insertion_sort
+local function std_insertion_sort(v, first, last, comp)
+    if first == last then return end
+    for i = first + 1, last - 1 do
+        if comp(v[i], v[first]) then
+            local val = v[i]
+            for k = i, first + 1, -1 do v[k] = v[k - 1] end
+            v[first] = val
+        else
+            std_unguarded_linear_insert(v, i, comp)
+        end
+    end
+end
+
+function H.std_sort(v, first, last, comp)
+    if first == last then return end
+    if comp == nil then comp = less end
+    introsort_loop(v, first, last, log2(last - first) * 2, comp)
+    -- std::__final_insertion_sort
+    if last - first > kStdSortThreshold then
+        std_insertion_sort(v, first, first + kStdSortThreshold, comp)
+        for i = first + kStdSortThreshold, last - 1 do std_unguarded_linear_insert(v, i, comp) end
+    else
+        std_insertion_sort(v, first, last, comp)
+    end
+end
+
+function H.std_partial_sort(v, first, middle, last, comp)
+    if comp == nil then comp = less end
+    -- std::__heap_select
+    make_heap(v, first, middle, comp)
+    for i = middle, last - 1 do
+        if comp(v[i], v[first]) then
+            -- std::__pop_heap(first, middle, i)
+            local value = v[i]
+            v[i] = v[first]
+            adjust_heap(v, first, 0, middle - first, value, comp)
+        end
+    end
+    sort_heap(v, first, middle, comp)
+end
+
+function H.std_make_heap(v, first, last, comp) make_heap(v, first, last, comp or less) end
+function H.std_sort_heap(v, first, last, comp) sort_heap(v, first, last, comp or less) end

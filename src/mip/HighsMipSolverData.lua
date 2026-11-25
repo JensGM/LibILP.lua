@@ -10,7 +10,7 @@
 -- domains, pseudocosts, workers) are vectors; getDomain(), getLp(), getCutPool(),
 -- getConflictPool() and getPseudoCost() return entry 0. pruned_treeweight is a HighsCDouble,
 -- changed in place (:set, :add). globalOrbits (a std::shared_ptr) is a table or nil.
--- worker_lp_iterations_stop (std::atomic<int64_t>) is a plain number; its "max" is 2^63.
+-- worker_lp_iterations_stop (std::atomic<int64_t>) is a plain number; its "max" is math.huge.
 -- rowintegral holds booleans.
 --
 -- Calling conventions of this file:
@@ -60,8 +60,10 @@ local stdmin, stdmax = H.stdmin, H.stdmax
 local string_format, string_sub = string.format, string.sub
 local setmetatable, type = setmetatable, type
 
--- std::numeric_limits<int64_t>::max(), as a double
-local kInt64Max = 9223372036854775807
+-- std::numeric_limits<int64_t>::max(), the "no stop" value of worker_lp_iterations_stop: it is
+-- only compared (==, ~=, <, <=) with LP iteration counts and with itself, so an infinity behaves
+-- the same (a double cannot hold 2^63 - 1)
+local kInt64Max = math.huge
 
 -- A class or function of a file that may not be written yet, by its name in H
 local function need(name)
@@ -125,7 +127,7 @@ end
 
 -- std::nextafter(x, -kHighsInf)
 local function nextafterDown(x)
-    if x ~= x or x == -kHighsInf then return x end
+    if H.isnan(x) or x == -kHighsInf then return x end
     if x == kHighsInf then return 1.7976931348623157e308 end
     if x == 0 then return -4.9406564584124654e-324 end
     local mantissa, exponent = math_frexp(x)
@@ -556,8 +558,13 @@ function HighsMipSolverData:solutionRowFeasible(solution)
         end
 
         local rowactivity = c_double_rowactivity:double()
-        if rowactivity > mipsolver:rowUpper(i) + feastol then return false end
-        if rowactivity < mipsolver:rowLower(i) - feastol then return false end
+        -- An infinite column value makes the HighsCDouble activity a NaN; both
+        -- C++ tests are then false and the row passes. Tested first, as the
+        -- game's Lua compares a NaN as true.
+        if not H.isnan(rowactivity) then
+            if rowactivity > mipsolver:rowUpper(i) + feastol then return false end
+            if rowactivity < mipsolver:rowLower(i) - feastol then return false end
+        end
     end
     return true
 end
@@ -591,8 +598,9 @@ function HighsMipSolverData:trivialHeuristics()
         -- Round bounds in to nearest integer
         col_lower[iCol] = math_ceil(col_lower[iCol])
         col_upper[iCol] = math_floor(col_upper[iCol])
-        local legal_bounds = col_lower[iCol] <= col_upper[iCol] and col_lower[iCol] < kHighsInf and
-            col_upper[iCol] > -kHighsInf and col_lower[iCol] == col_lower[iCol] and col_upper[iCol] == col_upper[iCol]
+        -- (the two std::isnan tests first, so that no NaN is compared)
+        local legal_bounds = not H.isnan(col_lower[iCol]) and not H.isnan(col_upper[iCol]) and
+            col_lower[iCol] <= col_upper[iCol] and col_lower[iCol] < kHighsInf and col_upper[iCol] > -kHighsInf
         if not legal_bounds then
             highsLogUser(mipsolver.options_mip_.log_options, HighsLogType.kInfo,
                 "HighsMipSolverData::trivialHeuristics() has detected " ..
@@ -1267,7 +1275,10 @@ function HighsMipSolverData:runSetup()
     -- extract cliques if they have not been extracted before
 
     local changedCols = self:getDomain():getChangedCols()
-    for k = 0, changedCols.n - 1 do self.implications:cleanupVarbounds(changedCols[k]) end
+    for k = 0, changedCols.n - 1 do
+        if k % 16 == 15 then H.tick() end -- (the port's yield point)
+        self.implications:cleanupVarbounds(changedCols[k])
+    end
     self:getDomain():clearChangedCols()
 
     self:getLp():getLpSolver():setOptionValue("presolve", H.kHighsOffString)
@@ -1513,6 +1524,12 @@ function HighsMipSolverData:transformNewIntegerFeasibleSolution(sol, possibly_st
 end
 
 function HighsMipSolverData:percentageInactiveIntegers()
+    -- Without integer columns C++ computes 0 / 0 here, a NaN, and every
+    -- caller's `>= limit` or `> 0` is then false; 0 gives the same answers
+    -- without comparing a NaN, which the game's Lua does not do reliably.
+    -- (The restart vote of HighsMipSolver, which does arithmetic with it, runs
+    -- only in the tree search, which needs integer columns.)
+    if self.numintegercols == 0 then return 0 end
     return 100.0 * (1.0 - (self.integer_cols.n - self.cliquetable:getSubstitutions().n) / self.numintegercols)
 end
 
@@ -1702,7 +1719,10 @@ function HighsMipSolverData:addIncumbent(sol, solobj, solution_source, print_dis
     --
     -- Happens if solobj improves on the upper bound or the MIP solution
     -- callback is active
-    local possibly_store_as_new_incumbent = solobj < self.upper_bound
+    -- (a NaN objective, from a trivial heuristic's infinite column value:
+    -- C++'s `<` is false; tested first, as the game's Lua compares a NaN as
+    -- true)
+    local possibly_store_as_new_incumbent = not H.isnan(solobj) and solobj < self.upper_bound
     local get_transformed_solution = possibly_store_as_new_incumbent or execute_mip_solution_callback
     -- Get the transformed objective and solution if required
     local transformed_solobj = get_transformed_solution and
@@ -2189,6 +2209,12 @@ function HighsMipSolverData:evaluateRootNode(worker)
 
         local stall = 0
         local smoothprogress = 0.0
+        -- In C++ the progress measure below becomes a NaN when a direction
+        -- has norm 0 (1 / sqrt(0) times 0), and avgdirection, and so every
+        -- later progress, stays NaN or infinite; its comparison is then false.
+        -- The game's Lua compares a NaN as true, so these flags stand for the
+        -- NaNs: directionNaN for avgdirection, smoothNaN for smoothprogress.
+        local directionNaN, smoothNaN = false, false
         local nseparounds = 0
         local sepa = need("HighsSeparation").new(worker)
         sepa:setLpRelaxation(self:getLp())
@@ -2246,20 +2272,34 @@ function HighsMipSolverData:evaluateRootNode(worker)
                 sqrnorm:add(curdirection[i] * curdirection[i])
             end
             -- #if 1
-            local scale = (1.0 / HighsCDouble.sqrt(sqrnorm)):double()
-            sqrnorm:set(0.0)
-            local dotproduct = HighsCDouble.new(0.0)
-            for i = 0, mipsolver:numCol() - 1 do
-                avgdirection[i] = (scale * curdirection[i] - avgdirection[i]) / nseparounds
-                sqrnorm:add(avgdirection[i] * avgdirection[i])
-                dotproduct:add(avgdirection[i] * curdirection[i])
-            end
-            -- #endif
+            if sqrnorm:double() == 0 then directionNaN = true end
+            local progress, progressNaN = 0, directionNaN
+            if not directionNaN then
+                local scale = (1.0 / HighsCDouble.sqrt(sqrnorm)):double()
+                sqrnorm:set(0.0)
+                local dotproduct = HighsCDouble.new(0.0)
+                for i = 0, mipsolver:numCol() - 1 do
+                    avgdirection[i] = (scale * curdirection[i] - avgdirection[i]) / nseparounds
+                    sqrnorm:add(avgdirection[i] * avgdirection[i])
+                    dotproduct:add(avgdirection[i] * curdirection[i])
+                end
+                -- #endif
 
-            local progress = (dotproduct / HighsCDouble.sqrt(sqrnorm)):double()
+                -- (0 / sqrt(0) is a NaN too)
+                if sqrnorm:double() == 0 then
+                    progressNaN = true
+                else
+                    progress = (dotproduct / HighsCDouble.sqrt(sqrnorm)):double()
+                end
+            end
 
             if nseparounds == 1 then
                 smoothprogress = progress
+                smoothNaN = progressNaN
+            elseif progressNaN or smoothNaN then
+                -- nextprogress is a NaN: C++'s test below is false
+                stall = 0
+                smoothNaN = true
             else
                 local alpha = 1.0 / 3.0
                 local nextprogress = (1.0 - alpha) * smoothprogress + alpha * progress
@@ -2583,13 +2623,16 @@ function HighsMipSolverData:setupDomainPropagation()
     local ARstart_, ARindex_, ARvalue_ = self.ARstart_, self.ARindex_, self.ARvalue_
     need("highsSparseTranspose")(model.num_row_, model.num_col_, model.a_matrix_.start_, model.a_matrix_.index_,
         model.a_matrix_.value_, ARstart_, ARindex_, ARvalue_)
+    H.tick() -- (the port's yield point)
 
     -- getPseudoCost() = HighsPseudocost(mipsolver): a copy assignment into the member
     self:getPseudoCost():assign(need("HighsPseudocost").new(mipsolver))
+    H.tick() -- (the port's yield point)
 
     -- compute the maximal absolute coefficients to filter propagation
     vecResize(self.maxAbsRowCoef, mipsolver:numRow(), 0)
     for i = 0, mipsolver:numRow() - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
         local maxabsval = 0.0
 
         local start = ARstart_[i]
@@ -2603,8 +2646,10 @@ function HighsMipSolverData:setupDomainPropagation()
     -- (HighsDomain has a user-declared copy assignment, so no move); the
     -- temporary then goes out of scope
     local tmpDomain = need("HighsDomain").new(mipsolver)
+    H.tick() -- (the port's yield point)
     self:getDomain():assign(tmpDomain)
     tmpDomain:destroy()
+    H.tick() -- (the port's yield point)
     self:getDomain():computeRowActivities()
 end
 
@@ -2679,6 +2724,9 @@ function HighsMipSolverData:setCallbackDataOut(mipsolver_objective_value)
     data_out.mip_primal_bound = primal_bound
     data_out.mip_dual_bound = dual_bound
     data_out.mip_gap = mip_rel_gap
+    -- (the port's own: the share of the tree explored, as printDisplayLine reads it, for the
+    -- progress of a job in src/Interface.lua; HiGHS's HighsCallbackOutput has no such field)
+    data_out.mip_explored = mipsolver.mipdata_.pruned_treeweight:double()
 end
 
 function HighsMipSolverData:interruptFromCallbackWithData(callback_type, mipsolver_objective_value, message)

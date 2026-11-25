@@ -1165,6 +1165,7 @@ function HEkk:solve(force_phase2)
     self.previous_iteration_cycling_detected = -kHighsIInf
 
     self:initialiseForSolve()
+    H.tick() -- (the port's yield point)
 
     local simplex_nla_status = self.simplex_nla_:debugCheckData("Before HEkk::solve()")
     local simplex_nla_ok = simplex_nla_status == HighsDebugStatus.kOk
@@ -1190,6 +1191,8 @@ function HEkk:solve(force_phase2)
 
     -- Initial solve according to strategy
     if simplex_strategy == H.kSimplexStrategyPrimal then
+        H.highsLogUser(options_.log_options, H.HighsLogType.kInfo, "Using %s\n",
+            self:simplexStrategyToString(H.kSimplexStrategyPrimal))
         local HEkkPrimal = H.HEkkPrimal
         if not HEkkPrimal then H.notPorted("HEkkPrimal") end
         local primal_solver = HEkkPrimal.new(self)
@@ -1197,9 +1200,32 @@ function HEkk:solve(force_phase2)
         return_status = H.interpretCallStatus(options_.log_options, call_status, return_status, "HEkkPrimal::solve")
     else
         -- Solve, depending on the particular strategy
+        local kInfo = H.HighsLogType.kInfo
+        if simplex_strategy == H.kSimplexStrategyDualTasks then
+            H.highsLogUser(options_.log_options, kInfo, "Using %s with concurrency of %d\n",
+                self:simplexStrategyToString(H.kSimplexStrategyDualTasks), info_.num_concurrency)
+        elseif simplex_strategy == H.kSimplexStrategyDualMulti then
+            H.highsLogUser(options_.log_options, kInfo, "Using %s with concurrency of %d\n",
+                self:simplexStrategyToString(H.kSimplexStrategyDualMulti), info_.num_concurrency)
+        else
+            local parallel_on = options_.parallel == H.kHighsOnString
+            local ss = H.highsFormatToString("Choosing to use %s%s", parallel_on and "serial " or "",
+                self:simplexStrategyToString(H.kSimplexStrategyDual))
+            if parallel_on then
+                ss = ss .. H.highsFormatToString(" despite setting parallel = on\n")
+                ss = ss .. H.highsFormatToString(
+                    "To force parallel dual simplex, set simplex_strategy to " ..
+                    "kSimplexStrategyDualTasks = %d or (preferably) kSimplexStrategyDualMulti = %d\n",
+                    H.kSimplexStrategyDualTasks, H.kSimplexStrategyDualMulti)
+            end
+            H.highsLogUser(options_.log_options, kInfo, "%s\n", ss)
+            H.highsLogUser(options_.log_options, kInfo, "Using %s\n",
+                self:simplexStrategyToString(H.kSimplexStrategyDual))
+        end
         local HEkkDual = H.HEkkDual
         if not HEkkDual then H.notPorted("HEkkDual") end
         local dual_solver = HEkkDual.new(self)
+        H.tick() -- (the port's yield point)
         call_status = dual_solver:solve(force_phase2)
         return_status = H.interpretCallStatus(options_.log_options, call_status, return_status, "HEkkDual::solve")
 
@@ -1217,6 +1243,7 @@ function HEkk:solve(force_phase2)
         end
     end
 
+    H.tick() -- (the port's yield point)
     if return_status == HighsStatus.kError then return self:returnFromEkkSolve(return_status) end
     return self:returnFromEkkSolve(return_status)
 end
@@ -1268,6 +1295,7 @@ function HEkk:setBasis(highs_basis)
             nonbasicMove_[iCol] = move
         end
         for iRow = 0, num_row - 1 do
+            if iRow % 32 == 31 then H.tick() end -- (the port's yield point)
             local iVar = num_col + iRow
             nonbasicFlag_[iVar] = kNonbasicFlagFalse
             hash.hi, hash.lo = sparse_combine(hash.hi, hash.lo, iVar)
@@ -1296,6 +1324,7 @@ function HEkk:setBasis(highs_basis)
     local nonbasicFlag_, nonbasicMove_, basicIndex_ = basis_.nonbasicFlag_, basis_.nonbasicMove_, basis_.basicIndex_
     local num_basic_variables = 0
     for iCol = 0, num_col - 1 do
+        if iCol % 32 == 31 then H.tick() end -- (the port's yield point)
         local iVar = iCol
         local lower = lp_.col_lower_[iCol]
         local upper = lp_.col_upper_[iCol]
@@ -1319,6 +1348,7 @@ function HEkk:setBasis(highs_basis)
         end
     end
     for iRow = 0, num_row - 1 do
+        if iRow % 32 == 31 then H.tick() end -- (the port's yield point)
         local iVar = num_col + iRow
         local lower = lp_.row_lower_[iRow]
         local upper = lp_.row_upper_[iRow]
@@ -1630,16 +1660,23 @@ end
 
 function HEkk:initialiseForSolve()
     self:initialiseSimplexLpBasisAndFactor()
+    H.tick() -- (the port's yield point; also between the steps below)
 
     self:updateSimplexOptions()
     self:initialiseSimplexLpRandomVectors()
+    H.tick()
     self:initialisePartitionedRowwiseMatrix() -- Timed
+    H.tick()
     self:allocateWorkAndBaseArrays()
     self:initialiseCost(SimplexAlgorithm.kPrimal, kSolvePhaseUnknown, false)
+    H.tick()
     self:initialiseBound(SimplexAlgorithm.kPrimal, kSolvePhaseUnknown, false)
     self:initialiseNonbasicValueAndMove()
+    H.tick()
     self:computePrimal() -- Timed
+    H.tick()
     self:computeDual() -- Timed
+    H.tick()
     self:computeSimplexInfeasible() -- Timed
     self:computeDualObjectiveValue() -- Timed
     self:computePrimalObjectiveValue() -- Timed
@@ -1716,7 +1753,10 @@ function HEkk:initialiseSimplexLpRandomVectors()
     -- Generate a vector of random reals
     local numTotRandomValue = info_.numTotRandomValue_
     vecResize(numTotRandomValue, num_tot)
-    for i = 0, num_tot - 1 do numTotRandomValue[i] = random:fraction() end
+    for i = 0, num_tot - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
+        numTotRandomValue[i] = random:fraction()
+    end
 end
 
 function HEkk:chooseSimplexStrategyThreads(options, info)
@@ -1993,7 +2033,10 @@ function HEkk:computeDualSteepestEdgeWeights(initial)
     local row_ep = HVector.new()
     row_ep:setup(num_row)
     local dual_edge_weight_ = self.dual_edge_weight_
-    for iRow = 0, num_row - 1 do dual_edge_weight_[iRow] = self:computeDualSteepestEdgeWeight(iRow, row_ep) end
+    for iRow = 0, num_row - 1 do
+        if iRow % 16 == 15 then H.tick() end -- (the port's yield point)
+        dual_edge_weight_[iRow] = self:computeDualSteepestEdgeWeight(iRow, row_ep)
+    end
 end
 
 function HEkk:computeDualSteepestEdgeWeight(iRow, row_ep)

@@ -1,0 +1,1 @@
+{"interpreter": "Lua 5.1", "N": 2000000, "empty_lua_call_us": 0.042644, "c_call_us": 0.054527, "per_call_us": {"arshift": 0.180536, "rshift": 0.141702, "bxor": 0.455973, "bor": 0.571976, "bnot": 0.089848, "lshift": 0.132285, "band": 0.618417}}

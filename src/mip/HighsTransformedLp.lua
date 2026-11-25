@@ -20,7 +20,8 @@ local H = LibILP.highs
 local vecResize = H.vecResize
 local HighsCDouble = H.HighsCDouble
 local kHighsInf = H.kHighsInf
-local math_abs, math_min, math_floor = math.abs, math.min, math.floor
+local math_abs, math_floor = math.abs, math.floor
+local stdmin = H.stdmin
 
 -- enum class BoundType : uint8_t
 local kUnused, kSimpleUb, kSimpleLb, kVariableUb, kVariableLb = 0, 1, 2, 3, 4
@@ -74,16 +75,19 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
     vecResize(lbDist, numTransformedCol, 0.0)
     vecResize(ubDist, numTransformedCol, 0.0)
     for i = 0, numTransformedCol - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         bestVlb[i] = { first = -1, second = VarBound.new() }
         bestVub[i] = { first = -1, second = VarBound.new() }
     end
     bestVlb.n, bestVub.n = numTransformedCol, numTransformedCol
     vecResize(self.boundTypes, numTransformedCol, kUnused)
     self.vectorsum:setDimension(numTransformedCol)
+    H.tick() -- (the port's yield point)
 
     local globaldom_ = globaldom
     local continuous_cols = mipdata.continuous_cols
     for k = 0, continuous_cols.n - 1 do
+        if k % 32 == 31 then H.tick() end -- (the port's yield point)
         local col = continuous_cols[k]
         if not mipdata:parallelLockActive() then mipdata.implications:cleanupVarbounds(col) end
 
@@ -108,13 +112,14 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
             ubDist[col] = bestub - col_value[col]
             if ubDist[col] <= feastol then ubDist[col] = 0.0 end
 
-            boundDist[col] = math_min(lbDist[col], ubDist[col])
+            boundDist[col] = stdmin(lbDist[col], ubDist[col])
         end
     end
 
     local nearestInteger = H.HighsIntegers.nearestInteger
     local integral_cols = mipdata.integral_cols
     for k = 0, integral_cols.n - 1 do
+        if k % 32 == 31 then H.tick() end -- (the port's yield point)
         local col = integral_cols[k]
         local bestub = globaldom_.col_upper_[col]
         local bestlb = globaldom_.col_lower_[col]
@@ -127,7 +132,7 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
 
         simpleLbDist[col] = col_value[col] - bestlb
         if simpleLbDist[col] <= feastol then simpleLbDist[col] = 0.0 end
-        local simpleBndDist = math_min(simpleLbDist[col], simpleUbDist[col])
+        local simpleBndDist = stdmin(simpleLbDist[col], simpleUbDist[col])
         if simpleBndDist > 0 and math_abs(nearestInteger(col_value[col]) - col_value[col]) < feastol then
             local first, second
             first, second, bestub = mipdata.implications:getBestVub(col, lpSolution, bestub, globaldom_)
@@ -139,7 +144,7 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
             if lbDist[col] <= feastol then lbDist[col] = 0.0 end
             ubDist[col] = bestub - col_value[col]
             if ubDist[col] <= feastol then ubDist[col] = 0.0 end
-            boundDist[col] = math_min(lbDist[col], ubDist[col])
+            boundDist[col] = stdmin(lbDist[col], ubDist[col])
             if boundDist[col] > simpleBndDist + feastol then
                 lbDist[col] = simpleLbDist[col]
                 ubDist[col] = simpleUbDist[col]
@@ -158,6 +163,7 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
     local numLpRow = lprelaxation:numRows()
     local indexOffset = mipsolver:numCol()
     for row = 0, numLpRow - 1 do
+        if row % 64 == 63 then H.tick() end -- (the port's yield point)
         local slackIndex = indexOffset + row
         local bestub = lprelaxation:slackUpper(row, globaldom_)
         local bestlb = lprelaxation:slackLower(row, globaldom_)
@@ -171,7 +177,7 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
             if ubDist[slackIndex] <= feastol then ubDist[slackIndex] = 0.0 end
             simpleUbDist[slackIndex] = ubDist[slackIndex]
 
-            boundDist[slackIndex] = math_min(lbDist[slackIndex], ubDist[slackIndex])
+            boundDist[slackIndex] = stdmin(lbDist[slackIndex], ubDist[slackIndex])
         end
     end
     return self
@@ -227,6 +233,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
 
     local i = 0
     while i < numNz do
+        if i % 32 == 31 then H.tick() end -- (the port's yield point)
         local col = inds[i]
 
         local lb = getLb(col)
@@ -234,7 +241,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
 
         local nextElement = false
         if ub - lb < mip.options_mip_.small_matrix_value then
-            tmpRhs:sub(math_min(lb, ub) * vals[i])
+            tmpRhs:sub(stdmin(lb, ub) * vals[i])
             remove(i)
             nextElement = true -- continue (without moving to the next element)
         end
@@ -257,7 +264,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 if redundant then
                     bestVub[col].first = -1
                     ubDist[col] = simpleUbDist[col]
-                    boundDist[col] = math_min(lbDist[col], ubDist[col])
+                    boundDist[col] = stdmin(lbDist[col], ubDist[col])
                 end
             end
 
@@ -273,7 +280,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 if redundant then
                     bestVlb[col].first = -1
                     lbDist[col] = simpleLbDist[col]
-                    boundDist[col] = math_min(lbDist[col], ubDist[col])
+                    boundDist[col] = stdmin(lbDist[col], ubDist[col])
                 end
             end
 

@@ -18,9 +18,10 @@
 --     updateViolationAndNorm(index, aj, violation, norm) returns violation, norm.
 --   * globaldom:tightenCoefficients(inds, vals, len, rhs) is read as returning
 --     the new rhs (a double& in C++); cutpool:addCut(...) returns the cut's index.
---   * pdqsort and std::partial_sort are a stable sort here (an insertion sort
---     below 24 elements, which is what pdqsort does there); std::partition is
---     libstdc++'s algorithm. The checks of HighsDebugSol are left out, as in a
+--   * pdqsort and pdqsort_branchless are H.pdqsort and H.pdqsort_branchless,
+--     std::partial_sort is H.std_partial_sort (libstdc++'s algorithm), and
+--     std::partition is libstdc++'s algorithm, so that ties are ordered as in
+--     HiGHS. The checks of HighsDebugSol are left out, as in a
 --     HiGHS built without HIGHS_DEBUGSOL; so is the check of the efficacy
 --     that HiGHS makes only in a debug build.
 local H = LibILP.highs
@@ -32,60 +33,12 @@ local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
 local kHighsInvMacheps = H.kHighsInvMacheps
 local math_floor, math_abs, math_max, math_min, math_sqrt = math.floor, math.abs, math.max, math.min, math.sqrt
+local stdmax, stdmin = H.stdmax, H.stdmin
 local math_ldexp, math_frexp, math_ceil = math.ldexp, math.frexp, math.ceil
 
--- pdqsort(v.begin() + first, v.begin() + last, comp): see HighsCliqueTable.lua
-local function sortRange(v, first, last, comp)
-    local n = last - first
-    if n < 2 then return end
-    if n < 24 then
-        for cur = first + 1, last - 1 do
-            local tmp = v[cur]
-            if comp(tmp, v[cur - 1]) then
-                local sift = cur
-                repeat
-                    v[sift] = v[sift - 1]
-                    sift = sift - 1
-                until sift == first or not comp(tmp, v[sift - 1])
-                v[sift] = tmp
-            end
-        end
-        return
-    end
-    local buf = {}
-    local width = 1
-    while width < n do
-        local lo = first
-        while lo < last do
-            local mid = math_min(lo + width, last)
-            local hi = math_min(lo + 2 * width, last)
-            local i, j, k = lo, mid, 0
-            while i < mid and j < hi do
-                if comp(v[j], v[i]) then
-                    buf[k] = v[j]
-                    j = j + 1
-                else
-                    buf[k] = v[i]
-                    i = i + 1
-                end
-                k = k + 1
-            end
-            while i < mid do
-                buf[k] = v[i]
-                i = i + 1
-                k = k + 1
-            end
-            while j < hi do
-                buf[k] = v[j]
-                j = j + 1
-                k = k + 1
-            end
-            for t = 0, k - 1 do v[lo + t] = buf[t] end
-            lo = hi
-        end
-        width = width * 2
-    end
-end
+-- pdqsort(v.begin() + first, v.begin() + last, comp): HiGHS's own pdqsort
+-- (extern/pdqsort), so that ties end in the order they end in in HiGHS
+local function sortRange(v, first, last, comp) H.pdqsort(v, first, last, comp) end
 
 -- std::partition(v.begin() + first, v.begin() + last, pred): the position returned
 local function partition(v, first, last, pred)
@@ -274,7 +227,7 @@ function HighsCutGeneration:determineCover(lpSol)
         end)
     end
 
-    local minlambda = math_max(10 * feastol, feastol * math_abs(self.rhs:double()))
+    local minlambda = stdmax(10 * feastol, feastol * math_abs(self.rhs:double()))
 
     while coversize ~= maxCoverSize do
         local lambda = (coverweight - self.rhs):double()
@@ -304,7 +257,7 @@ function HighsCutGeneration:separateLiftedKnapsackCover()
 
     local S = H.vecNew(coversize, 0.0)
     local coverflag = H.vecNew(rowlen, 0)
-    sortRange(cover, 0, cover.n, function(a, b) return vals[a] > vals[b] end)
+    H.pdqsort_branchless(cover, 0, cover.n, function(a, b) return vals[a] > vals[b] end)
 
     local abartmp = HighsCDouble.new(vals[cover[0]])
     local sigma = HighsCDouble.new(self.lambda)
@@ -328,7 +281,7 @@ function HighsCutGeneration:separateLiftedKnapsackCover()
     local sum = HighsCDouble.new(0.0)
     local cplussize = 0
     for i = 0, coversize - 1 do
-        sum:add(math_min(abar, vals[cover[i]]))
+        sum:add(stdmin(abar, vals[cover[i]]))
         S[i] = sum:double()
 
         if vals[cover[i]] > abar + feastol then
@@ -346,7 +299,7 @@ function HighsCutGeneration:separateLiftedKnapsackCover()
         local coef = 0.0
 
         local h = math_floor(hfrac + 0.5)
-        if h ~= 0 and math_abs(hfrac - h) * math_max(1.0, abar) <= epsilon and h <= cplussize - 1 then
+        if h ~= 0 and math_abs(hfrac - h) * stdmax(1.0, abar) <= epsilon and h <= cplussize - 1 then
             halfintegral = true
             coef = 0.5
         end
@@ -398,7 +351,7 @@ function HighsCutGeneration:separateLiftedMixedBinaryCover()
 
     for i = 0, coversize - 1 do coverflag[cover[i]] = true end
 
-    sortRange(cover, 0, cover.n, function(a, b) return vals[a] > vals[b] end)
+    H.pdqsort_branchless(cover, 0, cover.n, function(a, b) return vals[a] > vals[b] end)
     local sum = HighsCDouble.new(0)
 
     local lambda = self.lambda
@@ -435,7 +388,7 @@ function HighsCutGeneration:separateLiftedMixedBinaryCover()
                 vals[i] = 0
             end
         elseif coverflag[i] then
-            vals[i] = math_min(vals[i], lambda:double())
+            vals[i] = stdmin(vals[i], lambda:double())
             self.rhs:add(vals[i])
         else
             vals[i] = phi(vals[i])
@@ -462,7 +415,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     for c = 0, cover.n - 1 do coverflag[cover[c]] = true end
 
     local comp = function(a, b) return vals[a] > vals[b] end
-    sortRange(cover, 0, cover.n, comp)
+    H.pdqsort_branchless(cover, 0, cover.n, comp)
 
     local a = vec()
     local u = vec()
@@ -588,6 +541,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
         local k = math_min(trunc(av / al:double()), -1)
 
         while k >= kmin do
+            if k % 64 == 0 then H.tick() end -- (the port's yield point)
             if av >= (k * al + r):double() then return (av - (k + 1) * r):double() end
 
             if av >= (k * al):double() then return (k * (al - r)):double() end
@@ -604,6 +558,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
             local upperi = trunc(upper[cover[i]])
 
             for h = 0, upperi do
+                if h % 32 == 31 then H.tick() end -- (the port's yield point)
                 local mih = m[i] + h * a[i]
                 local uih = u[i] + h
                 local mihplusdeltai = mih + a[i] - cplusthreshold
@@ -611,6 +566,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
 
                 local k = trunc(((z - mihplusdeltai) / al):double()) - 1
                 while k <= kmax do
+                    if k % 64 == 0 then H.tick() end -- (the port's yield point)
                     if z <= (mihplusdeltai + k * al + r):double() then
                         return ((uih * ulminusetaplusone + k) * (al - r)):double()
                     end
@@ -641,6 +597,7 @@ function HighsCutGeneration:separateLiftedMixedIntegerCover()
     self.integralSupport = true
     self.integralCoefficients = false
     for i = 0, rowlen - 1 do
+        if i % 8 == 7 then H.tick() end -- (the port's yield point)
         if vals[i] ~= 0.0 then
             if not isintegral[i] then
                 if vals[i] < 0.0 then
@@ -694,7 +651,7 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
                 if solval[i] > feastol then
                     local delta = math_abs(self.vals[i])
                     if not (delta <= 1e-4 or delta == maxabsdelta) then
-                        maxabsdelta = math_max(maxabsdelta, delta)
+                        maxabsdelta = stdmax(maxabsdelta, delta)
                         vecPush(deltas, delta)
                     end
                 end
@@ -719,12 +676,12 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
         end
     end
 
-    vecPush(deltas, math_min(1.0, self.initialScale))
-    if not onlyInitialCMIRScale then vecPush(deltas, maxabsdelta + math_min(1.0, self.initialScale)) end
+    vecPush(deltas, stdmin(1.0, self.initialScale))
+    if not onlyInitialCMIRScale then vecPush(deltas, maxabsdelta + stdmin(1.0, self.initialScale)) end
 
     if deltas.n == 0 then return false end
 
-    sortRange(deltas, 0, deltas.n, function(x, y) return x < y end)
+    H.pdqsort(deltas, 0, deltas.n) -- (std::less<double>: the branchless partition, as in C++)
     local curdelta = deltas[0]
     for i = 1, deltas.n - 1 do
         if deltas[i] - curdelta <= 10 * feastol then
@@ -766,15 +723,21 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
             local scalaj = vals[j] * scale
             local downaj = fast_floor(scalaj + kHighsTiny)
             local fj = scalaj - downaj
-            local aj = downaj + math_max(0.0, (fj - f0) * oneoveroneminusf0)
+            local aj = downaj + stdmax(0.0, (fj - f0) * oneoveroneminusf0)
             viol, sqrnorm = self:updateViolationAndNorm(j, aj, viol, sqrnorm)
         end
 
         -- TODO: Add some minimum violation check, e.g., 0.001 * feastol?
-        return viol / math_sqrt(sqrnorm)
+        -- A NaN efficacy (0 / 0, or a NaN solution value) is nil: in every
+        -- caller C++'s `efficacy > bestefficacy` is then false, which is what
+        -- nil selects; the game's Lua would compare the NaN as true.
+        local efficacy = viol / math_sqrt(sqrnorm)
+        if H.isnan(efficacy) then return nil end
+        return efficacy
     end
 
     for n = 0, deltas.n - 1 do
+        if n % 8 == 7 then H.tick() end -- (the port's yield point)
         local delta = deltas[n]
         local efficacy = efficacyFor(delta)
         if efficacy ~= nil and efficacy > bestefficacy then
@@ -799,6 +762,7 @@ function HighsCutGeneration:cmirCutGenerationHeuristic(minEfficacy, onlyInitialC
 
     -- try to flip complementation of integers to increase efficacy
     for n = 0, integerinds.n - 1 do
+        if n % 8 == 7 then H.tick() end -- (the port's yield point)
         local kk = integerinds[n]
         if not (upper[kk] == kHighsInf) and not (solval[kk] <= feastol) then
             self:flipComplementation(kk)
@@ -890,10 +854,10 @@ function HighsCutGeneration:postprocessCut(globaldom)
 
     -- determine maximal absolute coefficient
     local maxAbsValue = 0.0
-    for i = 0, self.rowlen - 1 do maxAbsValue = math_max(math_abs(vals[i]), maxAbsValue) end
+    for i = 0, self.rowlen - 1 do maxAbsValue = stdmax(math_abs(vals[i]), maxAbsValue) end
 
     -- determine minimal allowed coefficient
-    local minCoefficientValue = 100 * feastol * math_max(maxAbsValue, 1e-3)
+    local minCoefficientValue = 100 * feastol * stdmax(maxAbsValue, 1e-3)
 
     -- remove small coefficients and check whether the remaining support is
     -- integral
@@ -941,7 +905,7 @@ function HighsCutGeneration:postprocessCut(globaldom)
 
         local scaleSmallestValToOne = true
 
-        if intscale ~= 0.0 and intscale * math_max(1.0, maxAbsValue) <= 4503599627370496 then -- 2^52
+        if intscale ~= 0.0 and intscale * stdmax(1.0, maxAbsValue) <= 4503599627370496 then -- 2^52
             -- A scale to make all value integral was found. The scale is only
             -- rejected if it is in a range where not all integral values are
             -- representable in double precision anymore or cannot be correctly
@@ -996,7 +960,7 @@ function HighsCutGeneration:postprocessCut(globaldom)
             -- exactly integral values down such that the smallest coefficient is
             -- around 1
             local minAbsValue = kHighsInf
-            for i = 0, self.rowlen - 1 do minAbsValue = math_min(math_abs(vals[i]), minAbsValue) end
+            for i = 0, self.rowlen - 1 do minAbsValue = stdmin(math_abs(vals[i]), minAbsValue) end
 
             self:scale(minAbsValue - epsilon)
         end
@@ -1031,7 +995,7 @@ function HighsCutGeneration:preprocessBaseInequality()
 
     local maxact = -feastol
     local maxAbsVal = 0
-    for i = 0, self.rowlen - 1 do maxAbsVal = math_max(math_abs(vals[i]), maxAbsVal) end
+    for i = 0, self.rowlen - 1 do maxAbsVal = stdmax(math_abs(vals[i]), maxAbsVal) end
 
     self.initialScale = self:scale(maxAbsVal)
 
@@ -1098,7 +1062,8 @@ function HighsCutGeneration:preprocessBaseInequality()
         if cancelNzs.n < numCancel then return false, hasUnboundedInts, hasGeneralInts, hasContinuous end
         if cancelNzs.n > numCancel then
             -- std::partial_sort(cancelNzs.begin(), cancelNzs.begin() + numCancel, cancelNzs.end(), comp)
-            sortRange(cancelNzs, 0, cancelNzs.n, function(x, y) return math_abs(vals[x]) < math_abs(vals[y]) end)
+            H.std_partial_sort(cancelNzs, 0, numCancel, cancelNzs.n,
+                function(x, y) return math_abs(vals[x]) < math_abs(vals[y]) end)
         end
 
         for i = 0, numCancel - 1 do
@@ -1142,11 +1107,13 @@ end
 --                  double& rhs, bool onlyInitialCMIRScale = false): returns the result, rhs
 function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitialCMIRScale)
     if onlyInitialCMIRScale == nil then onlyInitialCMIRScale = false end
+    H.tick() -- (the port's yield point)
     local feastol = self.feastol
     local intsPositive = true
     local ok
     ok, rhs_, intsPositive = transLp:transform(vals_, self.upper, self.solval, inds_, rhs_, intsPositive)
     if not ok then return false, rhs_ end
+    H.tick() -- (the port's yield point)
 
     self.rowlen = inds_.n
     self.inds = inds_
@@ -1156,6 +1123,7 @@ function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitial
     local hasUnboundedInts, hasGeneralInts, hasContinuous
     ok, hasUnboundedInts, hasGeneralInts, hasContinuous = self:preprocessBaseInequality()
     if not ok then return false, rhs_ end
+    H.tick() -- (the port's yield point)
 
     -- it can happen that there is an unbounded integer variable during the
     -- transform call so that the integers are not transformed to positive values.
@@ -1177,6 +1145,7 @@ function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitial
             onlyInitialCMIRScale) then
         return false, rhs_
     end
+    H.tick() -- (the port's yield point)
 
     -- remove the complementation if exists
     self:removeComplementation()
@@ -1198,6 +1167,7 @@ function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitial
     vecResize(inds_, self.rowlen, 0)
     ok, rhs_ = transLp:untransform(vals_, inds_, rhs_)
     if not ok then return false, rhs_ end
+    H.tick() -- (the port's yield point)
 
     self.rowlen = inds_.n
     self.inds = inds_
@@ -1208,6 +1178,7 @@ function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitial
     -- apply cut postprocessing including scaling and removal of small
     -- coefficients
     if not self:postprocessCut(transLp:getGlobaldom()) then return false, rhs_ end
+    H.tick() -- (the port's yield point)
     rhs_ = self.rhs:double()
     vecResize(vals_, self.rowlen, 0.0)
     vecResize(inds_, self.rowlen, 0)
@@ -1222,6 +1193,7 @@ function HighsCutGeneration:generateCut(transLp, inds_, vals_, rhs_, onlyInitial
     if violation:le(10 * feastol) then return false, rhs_ end
 
     rhs_ = transLp:getGlobaldom():tightenCoefficients(self.inds, self.vals, self.rowlen, rhs_)
+    H.tick() -- (the port's yield point)
 
     -- if the cut is violated by a small factor above the feasibility
     -- tolerance, add it to the cutpool
@@ -1246,6 +1218,25 @@ function HighsCutGeneration:generateConflict(localdomain, globaldom, proofinds, 
 
     -- lpRelaxation.getMipSolver().mipdata_->debugSolution.checkCut(inds, vals, rowlen, proofrhs);
 
+    -- DIFFERENCE from HiGHS (NaN): where the bound that the loop below takes
+    -- off the right-hand side is infinite (a free or one-sided column in a
+    -- dual proof), C++'s HighsCDouble rhs becomes infinite with a NaN low
+    -- part, so rhs and the solution values are NaNs from there on, and the
+    -- rest of the cut generation runs on comparisons with NaNs. The game's
+    -- Lua compares a NaN as true, so that run cannot be followed there; the
+    -- port gives up on such a proof (no cut, as when C++'s generation fails).
+    if not H.isfinite(proofrhs) then return false, proofrhs end
+    for i = 0, rowlen - 1 do
+        local col = inds[i]
+        local bound
+        if vals[i] < 0 and globaldom.col_upper_[col] ~= kHighsInf then
+            bound = globaldom.col_upper_[col]
+        else
+            bound = globaldom.col_lower_[col]
+        end
+        if bound == -kHighsInf or bound == kHighsInf then return false, proofrhs end
+    end
+
     local complementation = self.complementation
     H.vecAssign(complementation, rowlen, false)
 
@@ -1260,9 +1251,9 @@ function HighsCutGeneration:generateConflict(localdomain, globaldom, proofinds, 
         upper[i] = globaldom.col_upper_[col] - globaldom.col_lower_[col]
 
         if vals[i] < 0 then
-            solval[i] = math_min(globaldom.col_upper_[col], localdomain.col_upper_[col])
+            solval[i] = stdmin(globaldom.col_upper_[col], localdomain.col_upper_[col])
         else
-            solval[i] = math_max(globaldom.col_lower_[col], localdomain.col_lower_[col])
+            solval[i] = stdmax(globaldom.col_lower_[col], localdomain.col_lower_[col])
         end
         if vals[i] < 0 and globaldom.col_upper_[col] ~= kHighsInf then
             self.rhs:sub(globaldom.col_upper_[col] * vals[i])
@@ -1280,6 +1271,12 @@ function HighsCutGeneration:generateConflict(localdomain, globaldom, proofinds, 
     end
 
     if self.rhs:lt(activity) then
+        -- DIFFERENCE from HiGHS (NaN): with activity 0 (and rhs < 0) C++'s
+        -- solScale is infinite, every solval becomes a NaN (0 * inf) or
+        -- infinite, and the cut generation runs on NaN comparisons. The game's
+        -- Lua compares a NaN as true, so the port gives up on the proof (no
+        -- cut; under IEEE arithmetic every such case seen ended without one).
+        if activity == 0 then return false, proofrhs end
         local solScale = self.rhs:double() / activity
         for i = 0, rowlen - 1 do solval[i] = solval[i] * solScale end
     end
@@ -1438,6 +1435,7 @@ function HighsCutGeneration:tryGenerateCut(inds_, vals_, hasUnboundedInts, hasGe
     local saveIntegralCoefficients = false
     repeat
         if not self:determineCover(lpSol) then break end
+        H.tick() -- (the port's yield point)
 
         -- 2. use superadditive lifting function depending on structure of base
         --    inequality:
@@ -1454,6 +1452,7 @@ function HighsCutGeneration:tryGenerateCut(inds_, vals_, hasUnboundedInts, hasGe
     until true
 
     local minMirEfficacy = minEfficacy
+    local mirNaN = false -- (minMirEfficacy is a NaN in C++: see below)
     if success then
         -- save data that might otherwise be overwritten when calling the cmir
         -- separator
@@ -1469,7 +1468,15 @@ function HighsCutGeneration:tryGenerateCut(inds_, vals_, hasUnboundedInts, hasGe
 
         -- compute efficacy (distance cut off)
         local efficacy = violation / math_sqrt(sqrnorm)
-        if allowRejectCut and efficacy <= minEfficacy then
+        -- A NaN efficacy: C++'s `<=` is false, the cut is accepted and
+        -- minMirEfficacy becomes a NaN, against which no cmir efficacy is
+        -- greater, so cmirCutGenerationHeuristic returns false (bestdelta
+        -- stays -1). mirNaN stands for that NaN, decided without comparing
+        -- it, as the game's Lua compares a NaN as true.
+        if H.isnan(efficacy) then
+            mirNaN = true
+            tmpRhs, self.rhs = self.rhs, tmpRhs
+        elseif allowRejectCut and efficacy <= minEfficacy then
             -- reject cut
             success = false
             self.rhs = HighsCDouble.new(tmpRhs)
@@ -1484,8 +1491,9 @@ function HighsCutGeneration:tryGenerateCut(inds_, vals_, hasUnboundedInts, hasGe
     -- and, thus, complementation-related data does not have to be restored here.
     self.inds = self.tmpInds
     self.vals = self.tmpVals
+    H.tick() -- (the port's yield point)
 
-    if self:cmirCutGenerationHeuristic(minMirEfficacy, onlyInitialCMIRScale) then
+    if not mirNaN and self:cmirCutGenerationHeuristic(minMirEfficacy, onlyInitialCMIRScale) then
         -- take the cmir cut as it is better
         swapContents(inds_, self.tmpInds)
         swapContents(vals_, self.tmpVals)

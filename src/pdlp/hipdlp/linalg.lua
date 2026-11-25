@@ -17,11 +17,11 @@ local vecNew = H.vecNew
 local math_abs, math_sqrt, math_max, math_min = math.abs, math.sqrt, math.max, math.min
 local INFINITY = math.huge
 
-local function isinf(p) return p == INFINITY or p == -INFINITY end
-local function isfinite(v) return v == v and v ~= INFINITY and v ~= -INFINITY end
+-- (NaN-safe in the game: util/HighsVec)
+local isinf, isfinite = H.isinf, H.isfinite
 -- std::max / std::min: the first argument unless the second is greater / less
-local function stdmax(a, b) if a < b then return b end return a end
-local function stdmin(a, b) if b < a then return b end return a end
+local stdmax = H.stdmax
+local stdmin = H.stdmin
 
 function linalg.projectBox(x, l, u)
     return stdmax(l, stdmin(x, u))

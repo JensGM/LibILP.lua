@@ -39,8 +39,7 @@ local function idiv(a, b)
 end
 
 -- std::max and std::min
-local function cmax(a, b) if a < b then return b end return a end
-local function cmin(a, b) if b < a then return b end return a end
+local cmax, cmin = H.stdmax, H.stdmin -- (NaN-safe in the game: util/HighsVec)
 
 -- dst = std::move(src) for a vector the object holds
 local function moveInto(dst, src)
@@ -603,9 +602,11 @@ function Analyse:relaxSupernodes()
 
     local flops_1, spops_1 = self:relaxSnMaxNz()
     local ops_1 = flops_1 + Hipo.kSpopsWeightSn * spops_1
+    H.tick() -- (the port's yield point; also below)
 
     local flops_2, spops_2 = self:relaxSnNetOps()
     local ops_2 = flops_2 + Hipo.kSpopsWeightSn * spops_2
+    H.tick()
 
     local total_ops_reduced = ops_2 < ops_1
     local spops_reduced_enough = spops_2 < spops_1 * 0.6
@@ -813,6 +814,10 @@ function Analyse:doRelaxSnMaxNz(max_artificial_nz)
     temp_art_ops = temp_art_ops - self.dense_ops_norelax_
 
     -- if enough fake nz or ops have been added, stop.
+    -- With no dense operations at all C++ computes 0 / 0, a NaN; the game's
+    -- Lua does not compare a NaN reliably, so nil stands for it (see
+    -- relaxSnMaxNz).
+    if temp_art_ops == 0 and self.dense_ops_norelax_ == 0 then return nil, flops, spops end
     local ratio_fake = temp_art_ops / (temp_art_ops + self.dense_ops_norelax_)
 
     return ratio_fake, flops, spops
@@ -839,6 +844,9 @@ function Analyse:relaxSnMaxNz()
         -- added with the current value of max_artificial_nz
         local ratio_fake
         ratio_fake, flops, spops = self:doRelaxSnMaxNz(max_artificial_nz)
+        -- nil: C++'s ratio is a NaN, every comparison below is false, and the
+        -- "good ratio" branch returns
+        if ratio_fake == nil then return flops, spops end
 
         -- store the best ratio, in case a good ratio is never found
         local dist_ratio_fake = cmin(math_abs(ratio_fake - kLowerRatioRelax), math_abs(ratio_fake - kUpperRatioRelax))
@@ -1740,29 +1748,46 @@ function Analyse:run(S)
     if not self.ready_ then return Hipo.kRetGeneric end
     if self.n_ == 0 then return Hipo.kRetOk end
 
+    -- (H.tick() between the steps: the port's yield points)
     self:permute(self.iperm_)
+    H.tick()
     self:eTree()
+    H.tick()
     self:postorder()
+    H.tick()
 
     self:colCount()
+    H.tick()
 
     self:fundamentalSupernodes()
+    H.tick()
     self:relaxSupernodes()
+    H.tick()
     self:afterRelaxSn()
+    H.tick()
 
     self:reorderChildren()
+    H.tick()
 
     self:snPattern()
+    H.tick()
 
     self:relativeIndCols()
+    H.tick()
     self:relativeIndClique()
+    H.tick()
 
     self:computeBlockStart()
+    H.tick()
     self:computeCriticalPath()
+    H.tick()
     self:computeStackSize()
+    H.tick()
 
     self:computeTreeScheduleSolve()
+    H.tick()
     self:computeCriticalPathSolve()
+    H.tick()
 
     -- move relevant stuff into S
     S.n_ = self.n_

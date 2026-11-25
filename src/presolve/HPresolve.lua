@@ -74,11 +74,21 @@ local kContinuous = 0
 local kInteger = 1
 local kImplicitInteger = 4
 
-local math_abs, math_floor, math_ceil, math_max, math_min = math.abs, math.floor, math.ceil, math.max, math.min
+local math_abs, math_floor, math_ceil = math.abs, math.floor, math.ceil
+local stdmax, stdmin = H.stdmax, H.stdmin
 local math_log, math_frexp, math_ldexp = math.log, math.frexp, math.ldexp
 local setmetatable, type = setmetatable, type
 
 local kDoubleEpsilon = 2.220446049250313e-16 -- std::numeric_limits<double>::epsilon()
+
+-- this->timer->read(): the timer is not passed to setInput (PORTING.md); the
+-- callers set the field `timer` (the MIP solver's timer_, or the one the
+-- PresolveComponent has), and without one the clock reads 0
+local function timerRead(self)
+    local timer = self.timer
+    if timer ~= nil then return timer:read() end
+    return 0
+end
 
 local HPresolve = {}
 HPresolve.__index = HPresolve
@@ -430,8 +440,8 @@ function HPresolve:computeDynamism(vector)
     local maxAbsCoef = -kHighsInf
     for _, value in vector:iter() do
         local absCoef = math_abs(value)
-        minAbsCoef = math_min(minAbsCoef, absCoef)
-        maxAbsCoef = math_max(maxAbsCoef, absCoef)
+        minAbsCoef = stdmin(minAbsCoef, absCoef)
+        maxAbsCoef = stdmax(maxAbsCoef, absCoef)
     end
     return HighsCDouble.new(maxAbsCoef) / HighsCDouble.new(minAbsCoef)
 end
@@ -441,8 +451,8 @@ local function dynamismOfPositions(Avalue, positions)
     local maxAbsCoef = -kHighsInf
     for i = 0, positions.n - 1 do
         local absCoef = math_abs(Avalue[positions[i]])
-        minAbsCoef = math_min(minAbsCoef, absCoef)
-        maxAbsCoef = math_max(maxAbsCoef, absCoef)
+        minAbsCoef = stdmin(minAbsCoef, absCoef)
+        maxAbsCoef = stdmax(maxAbsCoef, absCoef)
     end
     return HighsCDouble.new(maxAbsCoef) / HighsCDouble.new(minAbsCoef)
 end
@@ -454,8 +464,8 @@ local function dynamismOfColumn(self, col)
     local pos = self.colhead[col]
     while pos ~= -1 do
         local absCoef = math_abs(Avalue[pos])
-        minAbsCoef = math_min(minAbsCoef, absCoef)
-        maxAbsCoef = math_max(maxAbsCoef, absCoef)
+        minAbsCoef = stdmin(minAbsCoef, absCoef)
+        maxAbsCoef = stdmax(maxAbsCoef, absCoef)
         pos = Anext[pos]
     end
     return HighsCDouble.new(maxAbsCoef) / HighsCDouble.new(minAbsCoef)
@@ -548,6 +558,8 @@ function HPresolve:setInputMip(mipsolver, presolve_reduction_limit)
     mipdata.implications:resize(mipsolver:numCol(), mipsolver:numRow())
 
     self:setInput(mipdata.presolvedModel, mipsolver.options_mip_, presolve_reduction_limit)
+    -- (C++ passes &mipsolver.timer_ to setInput)
+    self.timer = mipsolver.timer_
 end
 
 function HPresolve:okSetupPresolveDataStructures()
@@ -598,7 +610,9 @@ function HPresolve:okSetupPresolveDataStructures()
     end
 
     if not okResizeImpliedBoundData() then return false end
+    H.tick() -- (the port's yield point)
     if not okSetupMatrix() then return false end
+    H.tick() -- (the port's yield point)
 
     -- numDeletedCols and numDeletedRows are not cumulative through the
     -- whole of presolve, but "since the last time the model had no
@@ -618,6 +632,7 @@ end
 function HPresolve:setupSubstitutionOpportunities()
     local Acol = self.Acol
     for row = 0, self.model.num_row_ - 1 do
+        if row % 64 == 63 then H.tick() end -- (the port's yield point)
         if self:isDualImpliedFree(row) then
             for pos in rowNonzeros(self, row) do
                 if self:isImpliedFree(Acol[pos]) then
@@ -767,9 +782,27 @@ function HPresolve:isImpliedEquationAtUpper(row)
 end
 
 function HPresolve:chooseRules()
-    -- (the logging of this method is dropped, so silentLog() is not needed)
     local options = self.options
     local allow_rule_ = self.allow_rule_
+    local silent = self:silentLog()
+    local kInfo = H.HighsLogType.kInfo
+
+    -- All rules can be switched off, although the most fundamental can
+    -- only be switched off in initial sweep
+    local function allowedOffInInitialSweep(rule)
+        if rule == H.kPresolveRuleEmptyRow then return true end
+        if rule == H.kPresolveRuleSingletonRow then return true end
+        if rule == H.kPresolveRuleRedundantRow then return true end
+        if rule == H.kPresolveRuleEmptyCol then return true end
+        if rule == H.kPresolveRuleFixedCol then return true end
+        return false
+    end
+
+    local function logRule(rule)
+        H.highsLogUser(options.log_options, kInfo, " %1s Rule %2d (set bit %2d = %7d): %s\n",
+            allowedOffInInitialSweep(rule) and "*" or " ", rule, rule, 2 ^ rule,
+            H.utilPresolveRuleTypeToString(rule))
+    end
 
     local function setRulesForFullMode()
         -- All rules on in full mode
@@ -812,6 +845,19 @@ function HPresolve:chooseRules()
         -- no action is needed
         if not allow_rule_[rule] then return end
         allow_rule_[rule] = false
+        if not silent and options.log_dev_level ~= 0 then
+            H.highsLogUser(options.log_options, H.HighsLogType.kWarning,
+                "May require %s postsolve, so switched off \"%s\" rule\n", postsolve_type,
+                H.utilPresolveRuleTypeToString(rule))
+        end
+    end
+
+    if not silent and options.log_dev_level ~= 0 then
+        -- State which rules can be off, and what bit to set
+        H.highsLogUser(options.log_options, kInfo,
+            "Permitted suppression of presolve rules via presolve_rule_off option:\n")
+        for rule = H.kPresolveRuleMin, H.kPresolveRuleCount - 1 do logRule(rule) end
+        H.highsLogUser(options.log_options, kInfo, " * Only in initial sweep\n")
     end
 
     -- Set the pre-defined rules on/off according to the mode
@@ -829,15 +875,29 @@ function HPresolve:chooseRules()
         setRulesForLightMode()
     elseif options.presolve_mode == H.kPresolveModeFull then
         setRulesForFullMode()
+    else
+        H.highsLogUser(options.log_options, H.HighsLogType.kError, "Unrecognised presolve mode %d\n",
+            options.presolve_mode)
     end
     -- Possibly switch off specific rules defined by the user via
     -- presolve_rule_off
     if options.presolve_rule_off ~= 0 then
         -- Transform presolve_rule_off into logical settings in
-        -- allow_rule_[*]
+        -- allow_rule_[*], commenting on the rules switched off
+        if not silent then H.highsLogUser(options.log_options, kInfo, "Presolve rules switched off:\n") end
+        -- Keep track of whether to add the qualifier "* Only in initial
+        -- sweep" to the logging!
+        local off_in_initial_sweep = false
         for rule = H.kPresolveRuleMin, H.kPresolveRuleCount - 1 do
             local bit_ = 2 ^ rule
-            if bit.band(options.presolve_rule_off, bit_) ~= 0 then allow_rule_[rule] = false end
+            if bit.band(options.presolve_rule_off, bit_) ~= 0 then
+                off_in_initial_sweep = allowedOffInInitialSweep(rule) or off_in_initial_sweep
+                allow_rule_[rule] = false
+                if not silent then logRule(rule) end
+            end
+        end
+        if not silent and off_in_initial_sweep then
+            H.highsLogUser(options.log_options, kInfo, " * Only in initial sweep\n")
         end
     end
 
@@ -1006,7 +1066,7 @@ function HPresolve:getMaxAbsColVal(col)
     local maxVal = 0.0
     local pos = self.colhead[col]
     while pos ~= -1 do
-        maxVal = math_max(math_abs(Avalue[pos]), maxVal)
+        maxVal = stdmax(math_abs(Avalue[pos]), maxVal)
         pos = Anext[pos]
     end
     return maxVal
@@ -1016,7 +1076,7 @@ function HPresolve:getMaxAbsRowVal(row)
     local Avalue = self.Avalue
     local maxVal = 0.0
 
-    for pos in rowNonzeros(self, row) do maxVal = math_max(math_abs(Avalue[pos]), maxVal) end
+    for pos in rowNonzeros(self, row) do maxVal = stdmax(math_abs(Avalue[pos]), maxVal) end
 
     return maxVal
 end
@@ -1114,6 +1174,7 @@ function HPresolve:updateColImpliedBounds(row, col, val)
         if not self:checkUpdateColImpliedBounds(row) then return kOk end
         local Acol, Avalue = self.Acol, self.Avalue
         for pos in rowNonzeros(self, row) do
+            H.tick() -- (the port's yield point)
             local r = self:updateColImpliedBounds(row, Acol[pos], Avalue[pos])
             if r ~= kOk then return r end
         end
@@ -1422,6 +1483,7 @@ function HPresolve:shrinkProblem(postsolve_stack)
     local colhead, colsize, changedColFlag = self.colhead, self.colsize, self.changedColFlag
     -- Shrink the col data
     for i = 0, oldNumCol - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         if colDeleted[i] then
             newColIndex[i] = -1
         else
@@ -1469,6 +1531,7 @@ function HPresolve:shrinkProblem(postsolve_stack)
     local rowsizeImplInt, rowsizeSingleton = self.rowsizeImplInt, self.rowsizeSingleton
     local changedRowFlag, singleEquationChecked = self.changedRowFlag, self.singleEquationChecked
     for i = 0, oldNumRow - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         if rowDeleted[i] then
             newRowIndex[i] = -1
         else
@@ -1507,6 +1570,7 @@ function HPresolve:shrinkProblem(postsolve_stack)
     end
 
     for i = 0, model.num_col_ - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         local newSet = IntSet.new()
         local rows = implRowDualSourceByCol[i]:sorted()
         for k = 0, rows.n - 1 do
@@ -1517,6 +1581,7 @@ function HPresolve:shrinkProblem(postsolve_stack)
     end
 
     for i = 0, model.num_row_ - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         local newSet = IntSet.new()
         local cols = colImplSourceByRow[i]:sorted()
         for k = 0, cols.n - 1 do
@@ -1962,11 +2027,14 @@ function HPresolve:changeImplColUpper(col, newUpper, originRow)
 
     -- if the old and the new implied bound are not better than the upper
     -- bound, nothing needs to be updated
-    if not newImpliedFree and math_min(oldImplUpper, newUpper) >= model.col_upper_[col] then return end
+    if not newImpliedFree and stdmin(oldImplUpper, newUpper) >= model.col_upper_[col] then return end
 
     local Arow, Avalue, Anext = self.Arow, self.Avalue, self.Anext
     local pos = self.colhead[col]
+    local visited = 0 -- (for the port's yield point: a long column)
     while pos ~= -1 do
+        visited = visited + 1
+        if visited % 256 == 0 then H.tick() end -- (the port's yield point)
         local row = Arow[pos]
         self.impliedRowBounds:updatedImplVarUpper(row, col, Avalue[pos], oldImplUpper, oldUpperSource)
         if newImpliedFree and self:isDualImpliedFree(row) then
@@ -2013,11 +2081,14 @@ function HPresolve:changeImplColLower(col, newLower, originRow)
 
     -- if the old and the new implied bound are not better than the lower
     -- bound, nothing needs to be updated
-    if not newImpliedFree and math_max(oldImplLower, newLower) <= model.col_lower_[col] then return end
+    if not newImpliedFree and stdmax(oldImplLower, newLower) <= model.col_lower_[col] then return end
 
     local Arow, Avalue, Anext = self.Arow, self.Avalue, self.Anext
     local pos = self.colhead[col]
+    local visited = 0 -- (for the port's yield point: a long column)
     while pos ~= -1 do
+        visited = visited + 1
+        if visited % 256 == 0 then H.tick() end -- (the port's yield point)
         local row = Arow[pos]
         self.impliedRowBounds:updatedImplVarLower(row, col, Avalue[pos], oldImplLower, oldLowerSource)
         if newImpliedFree and self:isDualImpliedFree(row) then
@@ -2063,10 +2134,13 @@ function HPresolve:changeImplRowDualUpper(row, newUpper, originCol)
     self.implRowDualUpper[row] = newUpper
 
     -- nothing needs to be updated
-    if not newDualImplied and math_min(oldImplUpper, newUpper) >= self.rowDualUpper[row] then return end
+    if not newDualImplied and stdmin(oldImplUpper, newUpper) >= self.rowDualUpper[row] then return end
 
     local Acol, Avalue = self.Acol, self.Avalue
+    local visited = 0 -- (for the port's yield point: a long row)
     for pos in rowNonzeros(self, row) do
+        visited = visited + 1
+        if visited % 256 == 0 then H.tick() end -- (the port's yield point)
         local col = Acol[pos]
         self.impliedDualRowBounds:updatedImplVarUpper(col, row, Avalue[pos], oldImplUpper, oldUpperSource)
         self:markChangedCol(col)
@@ -2111,10 +2185,13 @@ function HPresolve:changeImplRowDualLower(row, newLower, originCol)
     self.implRowDualLower[row] = newLower
 
     -- nothing needs to be updated
-    if not newDualImplied and math_max(oldImplLower, newLower) <= self.rowDualLower[row] then return end
+    if not newDualImplied and stdmax(oldImplLower, newLower) <= self.rowDualLower[row] then return end
 
     local Acol, Avalue = self.Acol, self.Avalue
+    local visited = 0 -- (for the port's yield point: a long row)
     for pos in rowNonzeros(self, row) do
+        visited = visited + 1
+        if visited % 256 == 0 then H.tick() end -- (the port's yield point)
         local col = Acol[pos]
         self.impliedDualRowBounds:updatedImplVarLower(col, row, Avalue[pos], oldImplLower, oldLowerSource)
         self:markChangedCol(col)
@@ -2139,7 +2216,7 @@ function HPresolve:scaleMIP(postsolve_stack)
             for j = 0, rowpositions.n - 1 do
                 local nzPos = rowpositions[j]
                 if model.integrality_[Acol[nzPos]] == kContinuous then
-                    maxAbsVal = math_max(math_abs(Avalue[nzPos]), maxAbsVal)
+                    maxAbsVal = stdmax(math_abs(Avalue[nzPos]), maxAbsVal)
                 end
             end
 
@@ -2158,7 +2235,7 @@ function HPresolve:scaleMIP(postsolve_stack)
 
             local pos = self.colhead[i]
             while pos ~= -1 do
-                maxAbsVal = math_max(math_abs(Avalue[pos]), maxAbsVal)
+                maxAbsVal = stdmax(math_abs(Avalue[pos]), maxAbsVal)
                 pos = Anext[pos]
             end
 
@@ -2250,6 +2327,7 @@ local function okLinkTriplets(self, nrow)
     local Arow, Acol, Avalue = self.Arow, self.Acol, self.Avalue
     local impliedRowBounds, impliedDualRowBounds = self.impliedRowBounds, self.impliedDualRowBounds
     for pos = 0, nnz - 1 do
+        if pos % 64 == 63 then H.tick() end -- (the port's yield point)
         self:link(pos)
         impliedRowBounds:add(Arow[pos], Acol[pos], Avalue[pos])
         impliedDualRowBounds:add(Acol[pos], Arow[pos], Avalue[pos])
@@ -2258,6 +2336,7 @@ local function okLinkTriplets(self, nrow)
     if self.equations:empty() then
         vecAssign(self.eqiters, nrow, -1)
         for i = 0, nrow - 1 do
+            if i % 256 == 255 then H.tick() end -- (the port's yield point)
             -- register equation
             if self:isEquation(i) then
                 self.equations:emplace(self.rowsize[i], i)
@@ -2274,6 +2353,7 @@ function HPresolve:okFromCSC(Aval, Aindex, Astart)
     local ncol = Astart.n - 1
     local Acol, Arow = self.Acol, self.Arow
     for i = 0, ncol - 1 do
+        if i % 128 == 127 then H.tick() end -- (the port's yield point)
         for k = Astart[i], Astart[i + 1] - 1 do
             vecPush(Acol, i)
             vecPush(Arow, Aindex[k])
@@ -2460,6 +2540,7 @@ function HPresolve:toCSC(Aval, Aindex, Astart)
     local Avalue, Acol, Arow = self.Avalue, self.Acol, self.Arow
     local numslots = Avalue.n
     for i = 0, numslots - 1 do
+        if i % 512 == 511 then H.tick() end -- (the port's yield point)
         if Avalue[i] ~= 0.0 then
             local c = Acol[i]
             local pos = Astart[c + 1] - colsize[c]
@@ -2535,7 +2616,7 @@ function HPresolve:doubletonEq(postsolve_stack, row, rowType)
                     else
                         local abs1Val = math_abs(Avalue[nzPos1])
                         local abs2Val = math_abs(Avalue[nzPos2])
-                        if col1Size ~= col2Size and math_max(abs1Val, abs2Val) <= 2.0 * math_min(abs1Val, abs2Val) then
+                        if col1Size ~= col2Size and stdmax(abs1Val, abs2Val) <= 2.0 * stdmin(abs1Val, abs2Val) then
                             return (col1Size < col2Size)
                         elseif abs1Val > abs2Val then
                             return true
@@ -2848,7 +2929,10 @@ function HPresolve:rowPresolve(postsolve_stack, row)
         -- for binary variables here (see Suhl, Szymanski: Supernode processing
         -- of mixed-integer models. Comput. Optim. Appl. 3(4): 317-331 (1994)).
 
+        local visited = 0 -- (for the port's yield point: a long row)
         for pos in rowNonzeros(self, row) do
+            visited = visited + 1
+            if visited % 64 == 0 then H.tick() end -- (the port's yield point)
             -- get column index and coefficient
             local col = Acol[pos]
             local val = Avalue[pos]
@@ -3022,6 +3106,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                     -- (see std::vector::push_back performed in
                     -- HPresolve::addToMatrix).
                     for i = 0, rowpositions.n - 1 do
+                        H.tick() -- (the port's yield point)
                         local rowiter = rowpositions[i]
                         local col = Acol[rowiter]
 
@@ -3269,6 +3354,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                     rhsTightened = false
                     isInfeasible = false
                     for i = 0, rowCoefs.n - 1 do
+                        if i % 32 == 31 then H.tick() end -- (the port's yield point)
                         -- computed scaled coefficient
                         local scaleCoef = HighsCDouble.new(rowCoefs[i]) * intScale
                         -- round to the nearest integer
@@ -3277,7 +3363,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                         local coefDelta = intCoef - scaleCoef
                         -- store integral coefficient and maximum absolute value
                         rowCoefs[i] = intCoef:double()
-                        maxVal = math_max(math_abs(rowCoefs[i]), maxVal)
+                        maxVal = stdmax(math_abs(rowCoefs[i]), maxVal)
                         -- get column upper bound
                         local ub = model.col_upper_[rowIndex[i]]
                         if coefDelta:lt(-small_matrix_value) then
@@ -3289,7 +3375,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                                 if ub == kHighsInf then return false end
                                 lhs = lhs + coefDelta * ub
                             end
-                            minRhsTightening = math_max(-coefDelta:double(), minRhsTightening)
+                            minRhsTightening = stdmax(-coefDelta:double(), minRhsTightening)
                         elseif coefDelta:gt(small_matrix_value) then
                             if rhsFinite then
                                 if ub == kHighsInf then return false end
@@ -3300,7 +3386,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                             -- tightened by at least this amount for the scaled
                             -- constraint to dominate the unscaled constraint be
                             -- rounded by at least this value
-                            minLhsTightening = math_max(coefDelta:double(), minLhsTightening)
+                            minLhsTightening = stdmax(coefDelta:double(), minLhsTightening)
                         end
                     end
                     -- round left-hand and right-hand sides
@@ -3316,6 +3402,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                     if roundedLhs:ne(-kHighsInf) then self:changeRowLower(row, (roundedLhs / scalar):double()) end
                     if roundedRhs:ne(kHighsInf) then self:changeRowUpper(row, (roundedRhs / scalar):double()) end
                     for i = 0, rowCoefs.n - 1 do
+                        if i % 32 == 31 then H.tick() end -- (the port's yield point)
                         local delta = (HighsCDouble.new(rowCoefs[i]) / scalar - Avalue[rowpositions[i]]):double()
                         if not checkDelta or math_abs(delta) > small_matrix_value then
                             self:addToMatrix(row, rowIndex[i], delta)
@@ -3394,8 +3481,8 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                             local absval = math_abs(val)
                             -- compute minimum and maximum absolute coefficients
                             -- along the way
-                            minAbsCoef = math_min(minAbsCoef, absval)
-                            maxAbsCoef = math_max(maxAbsCoef, absval)
+                            minAbsCoef = stdmin(minAbsCoef, absval)
+                            maxAbsCoef = stdmax(maxAbsCoef, absval)
                             if val < 0.0 and model.col_upper_[col] ~= kHighsInf then
                                 -- complement
                                 rhs:sub(HighsCDouble.new(model.col_upper_[col]) * val)
@@ -3441,6 +3528,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                         local rhsRatio = rhs / roundedRhs
 
                         for i = 0, rowCoefs.n - 1 do
+                            if i % 32 == 31 then H.tick() end -- (the port's yield point)
                             -- coefficient sign has not been flipped for
                             -- complemented variables; take absolute value of
                             -- coefficient.
@@ -3475,6 +3563,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
                         for s in pairs(scalarSet) do scalars[#scalars + 1] = s end
                         table.sort(scalars)
                         for k = 1, #scalars do
+                            H.tick() -- (the port's yield point)
                             local accept
                             accept, roundedRhs = roundRow(scalars[k], rhs)
                             if accept then return true, roundedRhs end
@@ -3597,7 +3686,7 @@ function HPresolve:rowPresolve(postsolve_stack, row)
         -- smallest coefficients)
         if direction * rowSide == -kHighsInf or direction * impliedRowBound == kHighsInf or
             HighsCDouble.abs(HighsCDouble.new(rowSide) - HighsCDouble.new(impliedRowBound)):gt(
-                math_max((HighsCDouble.new(primal_feastol) / dynamism):double(), kDoubleEpsilon)) then
+                stdmax((HighsCDouble.new(primal_feastol) / dynamism):double(), kDoubleEpsilon)) then
             return kOk
         end
 
@@ -3899,7 +3988,7 @@ function HPresolve:detectDominatedCol(postsolve_stack, col, handleSingletonRows)
                 boundOnColDual = -impliedDualRowBounds:getSumLowerOrig(col, -model.col_cost_[col])
             end
             if math_abs(boundOnColDual) <=
-                math_max((HighsCDouble.new(options.dual_feasibility_tolerance) / dynamism):double(), kDoubleEpsilon) then
+                stdmax((HighsCDouble.new(options.dual_feasibility_tolerance) / dynamism):double(), kDoubleEpsilon) then
                 -- 1. column dual's upper bound is zero (since the column's
                 -- lower bound is infinite) and column dual's lower bound is
                 -- zero as well (direction = 1) or
@@ -4042,6 +4131,7 @@ function HPresolve:initialRowAndColPresolve(postsolve_stack)
     -- Lambda for a full scan over the rows
     local function presolveRows()
         for row = 0, model.num_row_ - 1 do
+            if row % 16 == 15 then H.tick() end -- (the port's yield point)
             if not self.rowDeleted[row] then
                 local r = self:rowPresolve(postsolve_stack, row)
                 if r ~= kOk then return r end
@@ -4055,6 +4145,7 @@ function HPresolve:initialRowAndColPresolve(postsolve_stack)
     local function presolveCols()
         local timing = self.analysis_.analyse_presolve_time_
         for col = 0, model.num_col_ - 1 do
+            if col % 16 == 15 then H.tick() end -- (the port's yield point)
             if not self.colDeleted[col] then
                 local r = self:colPresolve(postsolve_stack, col, timing)
                 if r ~= kOk then return r end
@@ -4147,7 +4238,18 @@ function HPresolve:presolve(postsolve_stack)
         model.sense_ = H.ObjSense.kMinimize
     end
 
-    -- (the timer and the logging of the sizes are dropped)
+    local silent = self:silentLog()
+    local report_frequency = 10
+    local current_time = timerRead(self)
+    local last_report_size = model.num_col_ + model.num_row_
+    local last_report_time = current_time
+    if options.presolve ~= H.kHighsOffString and not silent then
+        H.highsLogUser(options.log_options, H.HighsLogType.kInfo, "Presolving model\n")
+        local time_str = H.highsTimeSecondToString(current_time)
+        if options.timeless_log then time_str = "" end
+        H.highsLogUser(options.log_options, H.HighsLogType.kInfo, "%d rows, %d cols, %d nonzeros %s\n",
+            model.num_row_, model.num_col_, model:numNz(), time_str)
+    end
 
     -- Perform integer rounding of bounds on integer variables and check
     -- for trivial bound violations - which yield
@@ -4185,6 +4287,18 @@ function HPresolve:presolve(postsolve_stack)
     self:setupSubstitutionOpportunities()
 
     if options.presolve ~= H.kHighsOffString then
+        local function report()
+            if not silent then
+                local numCol = model.num_col_ - self.numDeletedCols
+                local numRow = model.num_row_ - self.numDeletedRows
+                local numNonz = self.Avalue.n - self.freeslots.n
+                local time_str = H.highsTimeSecondToString(current_time)
+                if options.timeless_log then time_str = "" end
+                H.highsLogUser(options.log_options, H.HighsLogType.kInfo, "%d rows, %d cols, %d nonzeros %s\n",
+                    numRow, numCol, numNonz, time_str)
+            end
+        end
+
         -- Possibly just perform a bespoke presolve rule test
         if options.presolve_rule_test ~= 0 then
             r = self:presolveRuleTest(postsolve_stack)
@@ -4225,6 +4339,16 @@ function HPresolve:presolve(postsolve_stack)
         -- function whose return value says whether to go round again)
         local function mainLoopBody()
             -- returns "continue", "break" or a Result to return
+            local current_size = model.num_col_ - self.numDeletedCols + model.num_row_ - self.numDeletedRows
+            if options.output_flag then
+                current_time = timerRead(self)
+                if current_size < 0.85 * last_report_size or current_time > last_report_time + report_frequency then
+                    last_report_size = current_size
+                    last_report_time = current_time
+                    report()
+                end
+            end
+
             r = self:fastPresolveLoop(postsolve_stack)
             if r ~= kOk then return r end
 
@@ -4261,7 +4385,10 @@ function HPresolve:presolve(postsolve_stack)
                 local numNz = self:numNonzeros()
                 r = self:sparsify(postsolve_stack)
                 if r ~= kOk then return r end
-                local nzReduction = 100.0 * (1.0 - (self:numNonzeros() / numNz))
+                -- With no nonzeros left C++ computes 0 / 0, a NaN, and its
+                -- `nzReduction > 0` is false; the game's Lua does not compare a
+                -- NaN reliably, so that case is decided here without one.
+                local nzReduction = numNz ~= 0 and 100.0 * (1.0 - (self:numNonzeros() / numNz)) or 0
 
                 if nzReduction > 0 then
                     r = self:fastPresolveLoop(postsolve_stack)
@@ -4361,6 +4488,10 @@ function HPresolve:presolve(postsolve_stack)
             if step == "break" then break end
             if step ~= "continue" then return step end
         end
+
+        if not self:reducedToEmpty() then report() end
+    else
+        H.highsLogUser(options.log_options, H.HighsLogType.kInfo, "\nPresolve is switched off\n")
     end
 
     return presolveReturn()
@@ -4421,16 +4552,26 @@ function HPresolve:checkLimits(postsolve_stack)
 end
 
 function HPresolve:storeCurrentProblemSize()
+    H.tick() -- (the port's yield point: between presolve's steps)
     self.oldNumCol = self.model.num_col_ - self.numDeletedCols
     self.oldNumRow = self.model.num_row_ - self.numDeletedRows
 end
 
 function HPresolve:problemSizeReduction()
-    local colReduction = 100.0 * (self.oldNumCol - (self.model.num_col_ - self.numDeletedCols)) / self.oldNumCol
-    local rowReduction = 100.0 * (self.oldNumRow - (self.model.num_row_ - self.numDeletedRows)) / self.oldNumRow
+    -- In C++ a model reduced to nothing gives 0 / 0 here, a NaN: std::max
+    -- returns its first argument when a comparison with a NaN is false, and
+    -- every caller's `> limit` is then false too. The game's Lua does not
+    -- compare a NaN as IEEE 754 says (seen in game on 2026-11-24: the loop of
+    -- fastPresolveLoop never ended), so no NaN is made or compared here: 0
+    -- stands for the NaN, which gives every caller the same answer.
+    H.tick() -- (the port's yield point: between presolve's steps)
+    local oldNumRow, oldNumCol = self.oldNumRow, self.oldNumCol
+    if oldNumRow == 0 then return 0 end
+    local rowReduction = 100.0 * (oldNumRow - (self.model.num_row_ - self.numDeletedRows)) / oldNumRow
+    if oldNumCol == 0 then return rowReduction end
+    local colReduction = 100.0 * (oldNumCol - (self.model.num_col_ - self.numDeletedCols)) / oldNumCol
 
-    -- (std::max of a NaN, as for 0 / 0, returns its first argument)
-    if colReduction > rowReduction then return colReduction end
+    if rowReduction < colReduction then return colReduction end
     return rowReduction
 end
 
@@ -4547,7 +4688,7 @@ function HPresolve:computeColBounds(col, boundCol, boundColValue, boundColCoeffP
         -- |jval| to keep the violation within the primal feasibility
         -- tolerance.
         if model.integrality_[col] ~= kContinuous then
-            local tol = isWorstCaseBound and primal_feastol / math_max(1.0, math_abs(triplet.jval)) or primal_feastol
+            local tol = isWorstCaseBound and primal_feastol / stdmax(1.0, math_abs(triplet.jval)) or primal_feastol
             bound = isLowerBound and math_ceil(bound - tol) or math_floor(bound + tol)
         end
         return bound
@@ -4559,18 +4700,18 @@ function HPresolve:computeColBounds(col, boundCol, boundColValue, boundColCoeffP
         if direction * triplet.jval < 0 then
             -- lower bounds
             if wantLower then
-                lowerBound = math_max(lowerBound, computeBound(triplet, rhs, direction, true, false))
+                lowerBound = stdmax(lowerBound, computeBound(triplet, rhs, direction, true, false))
             end
             if wantWorstCaseLower and worstCaseLowerBound ~= kHighsInf then
-                worstCaseLowerBound = math_max(worstCaseLowerBound, computeBound(triplet, rhs, direction, true, true))
+                worstCaseLowerBound = stdmax(worstCaseLowerBound, computeBound(triplet, rhs, direction, true, true))
             end
         else
             -- upper bounds
             if wantUpper then
-                upperBound = math_min(upperBound, computeBound(triplet, rhs, direction, false, false))
+                upperBound = stdmin(upperBound, computeBound(triplet, rhs, direction, false, false))
             end
             if wantWorstCaseUpper and worstCaseUpperBound ~= -kHighsInf then
-                worstCaseUpperBound = math_min(worstCaseUpperBound, computeBound(triplet, rhs, direction, false, true))
+                worstCaseUpperBound = stdmin(worstCaseUpperBound, computeBound(triplet, rhs, direction, false, true))
             end
         end
     end
@@ -4671,6 +4812,15 @@ function HPresolve:run(postsolve_stack)
     -- Presolve should only be called with a model that has a non-empty
     -- constraint matrix unless it has no rows
 
+    local options = self.options
+    local function reportReductions()
+        if options.presolve ~= H.kHighsOffString and self.reductionLimit < kHighsSize_tInf then
+            H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+                "Presolve performed %d of %d permitted reductions\n", postsolve_stack:numReductions(),
+                self.reductionLimit)
+        end
+    end
+
     -- (the C++ catches exceptions here; the port runs no solver code inside
     -- pcall, so an error is not turned into Result::kException)
     local result = self:presolve(postsolve_stack)
@@ -4680,9 +4830,11 @@ function HPresolve:run(postsolve_stack)
     self.analysis_:analysePresolveRuleLog(true)
     if result == Result.kPrimalInfeasible then
         self.presolve_status_ = HighsPresolveStatus.kInfeasible
+        reportReductions()
         return HighsModelStatus.kInfeasible
     elseif result == Result.kDualInfeasible then
         self.presolve_status_ = HighsPresolveStatus.kUnboundedOrInfeasible
+        reportReductions()
         return HighsModelStatus.kUnboundedOrInfeasible
     elseif result == Result.kOutOfMemory then
         self.presolve_status_ = HighsPresolveStatus.kOutOfMemory
@@ -4694,6 +4846,7 @@ function HPresolve:run(postsolve_stack)
     -- Result::kStopped corresponds to reaching the time or reduction
     -- limit, in which case any reductions performed are retained, so
     -- complete presolve as if it had run to completion
+    reportReductions()
     self:shrinkProblem(postsolve_stack)
 
     local mipsolver = self.mipsolver
@@ -4876,6 +5029,7 @@ function HPresolve:removeFixedCol(col, fixval)
     local Arow, Avalue, Anext = self.Arow, self.Avalue, self.Anext
     local coliter = self.colhead[col]
     while coliter ~= -1 do
+        H.tick() -- (the port's yield point)
         local colrow = Arow[coliter]
         local colval = Avalue[coliter]
 
@@ -4898,6 +5052,7 @@ function HPresolve:removeRowSingletons(postsolve_stack)
     local singletonRows = self.singletonRows
     local i = 0
     while i < self.singletonRows.n do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local row = self.singletonRows[i]
         if not (self.rowDeleted[row] or self.rowsize[row] > 1) then
             -- row presolve will delegate to rowSingleton() if the row size is 1
@@ -4916,6 +5071,7 @@ end
 function HPresolve:presolveColSingletons(postsolve_stack)
     local i = 0
     while i < self.singletonColumns.n do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         local col = self.singletonColumns[i]
         if not self.colDeleted[col] then
             local r = self:colPresolve(postsolve_stack, col)
@@ -4942,6 +5098,7 @@ function HPresolve:presolveChangedRows(postsolve_stack)
     local changedRows = self.changedRowIndices
     self.changedRowIndices = vec()
     for k = 0, changedRows.n - 1 do
+        if k % 16 == 15 then H.tick() end -- (the port's yield point)
         local row = changedRows[k]
         if not self.rowDeleted[row] then
             local r = self:rowPresolve(postsolve_stack, row)
@@ -4958,6 +5115,7 @@ function HPresolve:presolveChangedCols(postsolve_stack)
     local changedCols = self.changedColIndices
     self.changedColIndices = vec()
     for k = 0, changedCols.n - 1 do
+        if k % 16 == 15 then H.tick() end -- (the port's yield point)
         local col = changedCols[k]
         if not self.colDeleted[col] then
             local r = self:colPresolve(postsolve_stack, col)
@@ -4973,7 +5131,10 @@ function HPresolve:removeDoubletonEquations(postsolve_stack)
     local equations = self.equations
     -- (positions in the H.StdPairSet stand for the iterators)
     local eq = 0
+    local passes = 0 -- (passes since the last yield point)
     while eq < equations:size() do
+        passes = passes + 1
+        if passes % 16 == 0 then H.tick() end -- (the port's yield point)
         local first, eqrow = equations:get(eq)
         if self.rowsize[eqrow] > 2 then return kOk end
         -- rowPresolve may erase or re-key the entry of eqrow (e.g.

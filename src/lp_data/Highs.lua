@@ -3700,8 +3700,10 @@ function Highs:runPresolve(force_lp_presolve, force_presolve)
         presolve_.presolve_status_ = presolve_return_status
         --    presolve_.data_.presolve_log_ =
     else
-        -- Use presolve for LP (the timer is not passed: PORTING.md)
+        -- Use presolve for LP (the timer is not passed: PORTING.md, but set
+        -- as a field, for the log lines of presolve)
         presolve_:init(original_lp)
+        presolve_.timer = timer_
         presolve_.options_ = options_
         if options_.time_limit > 0 and options_.time_limit < kHighsInf then
             local current = timerRead(timer_)

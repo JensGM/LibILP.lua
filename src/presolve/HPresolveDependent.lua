@@ -2,8 +2,8 @@
 -- Ported from highs/presolve/HPresolveDependent.cpp, HiGHS 1.16.0. MIT licence.
 --
 -- Methods of HPresolve (src/presolve/HPresolve.lua, which loads first).
--- The time taken by the factorization is read from this->timer only for log
--- lines, which are dropped, so the timer is not read.
+-- The time taken by the factorization is read from this->timer (the field
+-- `timer` of HPresolve, 0 without one) only for its log lines.
 local H = LibILP.highs
 
 local HPresolve = H.HPresolve
@@ -12,7 +12,14 @@ if type(HPresolve) ~= "table" or HPresolve.Result == nil then
 end
 local Result = HPresolve.Result
 
-local math_max, math_min = math.max, math.min
+local stdmax, stdmin = H.stdmax, H.stdmin
+
+-- this->timer->read()
+local function timerRead(self)
+    local timer = self.timer
+    if timer ~= nil then return timer:read() end
+    return 0
+end
 
 
 function HPresolve:removeDependentEquations(postsolve_stack)
@@ -73,7 +80,13 @@ function HPresolve:removeDependentEquations(postsolve_stack)
         if row_count[iCol] ~= 0 then num_variables = num_variables + 1 end
     end
     local num_nz = matrix:numNz()
-    -- (the "Considering dependency of ..." user log line is dropped)
+    local silent = self:silentLog()
+    local plural = H.highsIntToPlural
+    if not silent then
+        H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+            "Considering dependency of %d equation%s in %d variable%s with %d nonzero%s\n",
+            num_equations, plural(num_equations), num_variables, plural(num_variables), num_nz, plural(num_nz))
+    end
     -- Identify any dependent equations
     local colSet = H.vecNew(num_equations, 0)
     for k = 0, num_equations - 1 do colSet[k] = k end -- std::iota
@@ -89,18 +102,37 @@ function HPresolve:removeDependentEquations(postsolve_stack)
     -- ToDo: This is strictly non-deterministic, but so conservative
     -- that it'll only reap the cases when factor.build never finishes
     local kMaxDependentEquationsTime = 100
-    local time_limit = math_max(1.0, math_min(0.01 * options.time_limit, kMaxDependentEquationsTime))
+    local time_limit = stdmax(1.0, stdmin(0.01 * options.time_limit, kMaxDependentEquationsTime))
     factor:setTimeLimit(time_limit)
     -- Determine rank deficiency of the equations
+    local time_taken = -timerRead(self)
     local build_return = factor:build()
+    time_taken = time_taken + timerRead(self)
     -- Analyse what's been removed
     local num_removed_row = 0
     local num_removed_nz = 0
     local num_fictitious_rows_skipped = 0
     if build_return == H.kBuildKernelReturnTimeout then
         -- HFactor::build has timed out, so just return
-        -- (the user log lines are dropped)
+        if not silent then
+            if options.log_dev_level > 0 then
+                H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+                    "GrepDependentEq,%s,%d,%d,%d,%d,%d,%d,%g,Terminated\n", model.model_name_, num_equations,
+                    num_variables, model.num_col_, num_nz, num_removed_row, num_removed_nz, time_taken)
+            end
+            H.highsLogUser(options.log_options, H.HighsLogType.kInfo,
+                "   Dependent equations search terminated after %.3gs due to expected time exceeding limit\n",
+                time_taken)
+        end
         return returnOk()
+    else
+        local pct_off_timeout = 1e2 * math.abs(time_taken - time_limit) / time_limit
+        if not silent and pct_off_timeout < 1.0 then
+            H.highsLogUser(options.log_options, H.HighsLogType.kWarning,
+                "   Dependent equations search finished within %.2f%% of limit of %.2fs: " ..
+                "risk of non-deterministic behaviour if solve is repeated\n",
+                pct_off_timeout, time_limit)
+        end
     end
     -- build_return as rank_deficiency must be valid
     local rank_deficiency = build_return
@@ -115,8 +147,27 @@ function HPresolve:removeDependentEquations(postsolve_stack)
             num_fictitious_rows_skipped = num_fictitious_rows_skipped + 1
         end
     end
-    -- (the "Dependent equations search ..." log line is dropped)
-    local _ = num_variables + num_nz + num_removed_row + num_removed_nz + num_fictitious_rows_skipped
+    if not silent then
+        local fmt = H.highsFormatToString
+        local ss = fmt("Dependent equations search")
+        if options.log_dev_level > 0 then
+            ss = ss .. fmt(" with %d / %d variable%s and %d nonzero%s", num_variables, model.num_col_,
+                plural(num_variables), num_nz, plural(num_nz))
+        end
+        ss = ss .. fmt(" removed %d equation%s and %d nonzero%s", num_removed_row, plural(num_removed_row),
+            num_removed_nz, plural(num_removed_nz))
+        if options.log_dev_level > 0 then
+            ss = ss .. fmt(" in %.2fs with bounds in (%.2f, %.2f)s", time_taken, factor.min_time_bound_ or 0,
+                factor.max_time_bound_ or 0)
+            if num_fictitious_rows_skipped ~= 0 then
+                ss = ss .. fmt(", avoiding %d fictitious row%s", num_fictitious_rows_skipped,
+                    plural(num_fictitious_rows_skipped))
+            end
+            H.highsLogDev(options.log_options, H.HighsLogType.kInfo, "%s\n", ss)
+        else
+            H.highsLogUser(options.log_options, H.HighsLogType.kInfo, "%s\n", ss)
+        end
+    end
     return returnOk()
 end
 

@@ -279,6 +279,7 @@ getKktFailuresInner = function(options, is_qp, lp, gradient, solution, highs_inf
     -- infeasibilities and residual errors
     for pass = 0, 1 do
         for iVar = 0, lp.num_col_ + lp.num_row_ - 1 do
+            if iVar % 128 == 127 then H.tick() end -- (the port's yield point)
             local is_col = iVar < lp.num_col_
             if is_col then
                 local iCol = iVar

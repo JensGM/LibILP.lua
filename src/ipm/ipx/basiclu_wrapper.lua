@@ -36,7 +36,14 @@ function BasicLu.new(control, dim)
     self.istore_ = vecNew(size, 0)
     self.xstore_ = vecNew(size, 0.0)
     local status = BLU("basiclu_initialize")(dim, self.istore_, self.xstore_)
-    if status ~= BLU("BASICLU_OK") then error("basiclu_initialize failed") end
+    if status ~= BLU("BASICLU_OK") then
+        -- throw std::logic_error("basiclu_initialize failed") (dim 0: a model
+        -- whose rows were all free). The port has no exceptions: the error is
+        -- recorded in the control, the callers up to LpSolver::Solve return at
+        -- once, and solveLpIpx hands it to the catch of solveLp.
+        control.exception_ = "basiclu_initialize failed"
+        return nil
+    end
     -- Set initial size of BASICLU work arrays to 1 element, so that data()
     -- does not return NULL (not sure if it would if size is 0).
     self.Li_ = vecNew(1, 0)

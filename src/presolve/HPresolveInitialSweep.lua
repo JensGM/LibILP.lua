@@ -15,7 +15,8 @@ local H = LibILP.highs
 local kHighsInf = H.kHighsInf
 local HighsVarType = H.HighsVarType
 local HighsCDouble = H.HighsCDouble
-local math_abs, math_max = math.abs, math.max
+local math_abs = math.abs
+local stdmax = H.stdmax
 
 local HPresolveInitialSweep = {}
 HPresolveInitialSweep.__index = HPresolveInitialSweep
@@ -51,7 +52,7 @@ function HPresolveInitialSweep:checkColBounds(col)
     local max_abs_col_value = 0
     local a_matrix = lp_.a_matrix_
     for iEl = a_matrix.start_[col], a_matrix.start_[col + 1] - 1 do
-        max_abs_col_value = math_max(math_abs(a_matrix.value_[iEl]), max_abs_col_value)
+        max_abs_col_value = stdmax(math_abs(a_matrix.value_[iEl]), max_abs_col_value)
     end
     local isFixed = false
     -- Check for simple infeasibility in the original LP should
@@ -132,7 +133,7 @@ function HPresolveInitialSweep:getMaxAbsColVal(col)
     local a_matrix = self.lp_.a_matrix_
     local maxVal = 0.0
     for iEl = a_matrix.start_[col], a_matrix.start_[col + 1] - 1 do
-        maxVal = math_max(math_abs(a_matrix.value_[iEl]), maxVal)
+        maxVal = stdmax(math_abs(a_matrix.value_[iEl]), maxVal)
     end
     return maxVal
 end
@@ -197,6 +198,7 @@ function HPresolveInitialSweep:run(postsolve_stack)
     -- Pass through the columns, identifying any that are empty or
     -- fixed, so can be removed, updating the LP in place.
     for iCol = 0, lp_.num_col_ - 1 do
+        if iCol % 32 == 31 then H.tick() end -- (the port's yield point)
         local col_nnz = a_matrix.start_[iCol + 1] - a_matrix.start_[iCol]
         result, isFixed = self:checkColBounds(iCol)
         if result ~= Result.kOk then return result end
@@ -299,6 +301,7 @@ function HPresolveInitialSweep:run(postsolve_stack)
         local has_singleton_row = H.vecNew(lp_.num_col_, false)
         local newRowIndex = H.vecNew(lp_.num_row_, 0)
         for iRow = 0, lp_.num_row_ - 1 do
+            if iRow % 64 == 63 then H.tick() end -- (the port's yield point)
             if allow_rule_[H.kPresolveRuleEmptyRow] and row_count[iRow] == 0 then
                 -- Remove empty row
                 result = self:emptyRow(postsolve_stack, iRow)
@@ -419,9 +422,17 @@ function HPresolveInitialSweep:run(postsolve_stack)
     end
     -- Add doubleton equations, column singletons, variable locks
 
-    -- (the "Initial sweep removes ..." and "Initial sweep identifies ..." user
-    -- log lines are dropped: the port logs nothing)
-    local _ = original_num_col + original_num_row + num_removed_cols + num_removed_rows
+    local log_options = self.options_.log_options
+    if num_fixed_col ~= 0 or num_empty_col ~= 0 then
+        H.highsLogUser(log_options, H.HighsLogType.kInfo,
+            "Initial sweep removes %d + %d = %d / %d empty + fixed columns\n",
+            num_empty_col, num_fixed_col, num_removed_cols, original_num_col)
+    end
+    if num_empty_row ~= 0 or num_singleton_row ~= 0 or num_redundant_row ~= 0 then
+        H.highsLogUser(log_options, H.HighsLogType.kInfo,
+            "Initial sweep identifies %d + %d + %d = %d / %d empty + singleton + redundant rows\n",
+            num_empty_row, num_singleton_row, num_redundant_row, num_removed_rows, original_num_row)
+    end
 
     return Result.kOk
 end

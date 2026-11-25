@@ -19,7 +19,8 @@ local HighsVarType = H.HighsVarType
 local HighsHashHelpers = H.HighsHashHelpers
 local bit = bit
 local band, bor, bnot, lshift = bit.band, bit.bor, bit.bnot, bit.lshift
-local math_abs, math_max, math_min, math_floor = math.abs, math.max, math.min, math.floor
+local math_abs, math_floor = math.abs, math.floor
+local stdmax, stdmin = H.stdmax, H.stdmin
 
 
 function HPresolve:dominatedColumns(postsolve_stack)
@@ -135,6 +136,7 @@ function HPresolve:dominatedColumns(postsolve_stack)
     end
 
     for i = 0, Avalue.n - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         if Avalue[i] ~= 0 then
             local row = Arow[i]
             local col = Acol[i]
@@ -165,6 +167,7 @@ function HPresolve:dominatedColumns(postsolve_stack)
 
     local result
     for j = 0, model.num_col_ - 1 do
+        if j % 4 == 3 then H.tick() end -- (the port's yield point)
         -- skip deleted columns
         if not colDeleted[j] then
             -- increment counter for number of columns
@@ -241,14 +244,14 @@ function HPresolve:dominatedColumns(postsolve_stack)
                     -- (i) x_j <= MINL^k_j(otherColBound)
                     upperBound = self:computeImpliedUpperBound(col, otherCol, otherColBound, otherColCoeffPattern)
                     -- (iii) x_j >= min{colBound, MAXL^k_j(otherColBound)}
-                    lowerBound = math_min(colBound,
+                    lowerBound = stdmin(colBound,
                         self:computeImpliedLowerBound(col, otherCol, otherColBound, otherColCoeffPattern))
                     if model.col_cost_[col] <= 0 then
                         -- (v) if c_j <= 0, then x_j >= min{colBound,
                         --                                  MINU^k_j(otherColBound)}
                         local worstCaseUpper = self:computeWorstCaseUpperBound(col, otherCol, otherColBound,
                             otherColCoeffPattern)
-                        lowerBound = math_max(lowerBound, math_min(colBound, worstCaseUpper))
+                        lowerBound = stdmax(lowerBound, stdmin(colBound, worstCaseUpper))
                     end
                 else
                     -- For negated-column domination the paper's x_j is negated,
@@ -257,14 +260,14 @@ function HPresolve:dominatedColumns(postsolve_stack)
                     -- (ii) x_k >= MAXL^j_k(otherColBound)
                     lowerBound = self:computeImpliedLowerBound(col, otherCol, otherColBound, otherColCoeffPattern)
                     -- (iv) x_k <= max{colBound, MINL^j_k(otherColBound)}
-                    upperBound = math_max(colBound,
+                    upperBound = stdmax(colBound,
                         self:computeImpliedUpperBound(col, otherCol, otherColBound, otherColCoeffPattern))
                     if model.col_cost_[col] >= 0 then
                         -- (vi) if c_k >= 0, then x_k <= max{colBound,
                         --                                   MAXU^j_k(otherColBound)}
                         local worstCaseLower = self:computeWorstCaseLowerBound(col, otherCol, otherColBound,
                             otherColCoeffPattern)
-                        upperBound = math_min(upperBound, math_max(colBound, worstCaseLower))
+                        upperBound = stdmin(upperBound, stdmax(colBound, worstCaseLower))
                     end
                 end
                 -- update bounds
@@ -361,6 +364,7 @@ function HPresolve:dominatedColumns(postsolve_stack)
                 if rowDeleted[row] then return Result.kOk end
                 self:getRowPositions(row, check_rowpositions)
                 for p = 0, check_rowpositions.n - 1 do
+                    if p % 8 == 7 then H.tick() end -- (the port's yield point)
                     local pos = check_rowpositions[p]
                     -- (`continue` in the C++)
                     if not (Avalue[pos] == 0.0 or Arow[pos] ~= row) then

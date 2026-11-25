@@ -12,7 +12,8 @@
 local H = LibILP.highs
 
 local vecResize, vecAssign, vecClear = H.vecResize, H.vecAssign, H.vecClear
-local math_abs, math_min, math_max = math.abs, math.min, math.max
+local math_abs = math.abs
+local stdmin, stdmax = H.stdmin, H.stdmax
 
 function H.convertToMinimization(lp)
     if lp.sense_ ~= H.ObjSense.kMinimize then
@@ -116,9 +117,9 @@ function H.minimizeComponentQP(col, mu, lp, objective, residual, sol)
     -- matlab
     local new_x
     if theta > 0 then
-        new_x = math_min(theta, lp.col_upper_[col])
+        new_x = stdmin(theta, lp.col_upper_[col])
     else
-        new_x = math_max(theta, lp.col_lower_[col])
+        new_x = stdmax(theta, lp.col_lower_[col])
     end
     delta_x = new_x - sol.col_value[col]
 
@@ -171,9 +172,9 @@ function H.minimizeComponentIca(col, mu, lambda, lp, objective, residual, sol)
     -- matlab
     local new_x
     if theta > 0 then
-        new_x = math_min(theta, lp.col_upper_[col])
+        new_x = stdmin(theta, lp.col_upper_[col])
     else
-        new_x = math_max(theta, lp.col_lower_[col])
+        new_x = stdmax(theta, lp.col_lower_[col])
     end
     delta_x = new_x - sol.col_value[col]
 

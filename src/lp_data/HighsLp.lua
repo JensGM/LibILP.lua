@@ -81,6 +81,7 @@ end
 local function copyNameHash(hash)
     local copy = HighsNameHash.new()
     for name, index in pairs(hash.name2index) do copy.name2index[name] = index end
+    copy.num_name_ = hash.num_name_
     return copy
 end
 
@@ -841,12 +842,14 @@ end
 function HighsNameHash:form(names)
     self:clear()
     local name2index = self.name2index
+    local num_name = 0
     for index = 0, names.n - 1 do
         local name = names[index]
         local existing = name2index[name]
         local duplicate = existing ~= nil
         if not duplicate then
             name2index[name] = index
+            num_name = num_name + 1
         else
             -- Find the original
             if existing >= 0 then
@@ -861,6 +864,7 @@ function HighsNameHash:form(names)
             end
         end
     end
+    self.num_name_ = num_name
 end
 
 function HighsNameHash:hasDuplicate(names)
@@ -872,14 +876,14 @@ function HighsNameHash:hasDuplicate(names)
         has_duplicate = name2index[name] ~= nil
         if has_duplicate then break end
         name2index[name] = index
+        self.num_name_ = self.num_name_ + 1
     end
     self:clear()
     return has_duplicate
 end
 
 function HighsNameHash:addName(index, name)
-    -- if (!this->size()) return;
-    if next(self.name2index) == nil then return end
+    if self:size() == 0 then return end
     self:addNameFindsDuplicate(index, name)
 end
 
@@ -897,6 +901,7 @@ function HighsNameHash:addNameFindsDuplicate(index, name)
         return true
     end
     name2index[name] = index
+    self.num_name_ = self.num_name_ + 1
     return false
 end
 
@@ -912,6 +917,7 @@ function HighsNameHash:updateFindsDuplicate(index, old_name, new_name)
         else
             -- Old name was unique, so erase it
             name2index[old_name] = nil
+            self.num_name_ = self.num_name_ - 1
         end
     end
     return self:addNameFindsDuplicate(index, new_name)

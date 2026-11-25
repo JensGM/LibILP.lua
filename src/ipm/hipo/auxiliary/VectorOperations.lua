@@ -62,14 +62,15 @@ function Hipo.infNorm(x)
     for i = 0, x.n - 1 do
         -- std::max(norm, nan) is norm
         local value = math_abs(x[i])
-        if norm < value then norm = value end
+        -- (the NaN is tested first, as the game's Lua compares a NaN as true)
+        if not H.isnan(value) and norm < value then norm = value end
     end
     return norm
 end
 
 function Hipo.isNanVector(x)
     for i = 0, x.n - 1 do
-        if x[i] ~= x[i] then return true end
+        if H.isnan(x[i]) then return true end
     end
     return false
 end

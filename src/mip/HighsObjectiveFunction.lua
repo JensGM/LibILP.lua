@@ -12,7 +12,6 @@ local vec, vecPush, vecResize = H.vec, H.vecPush, H.vecResize
 local HighsHashHelpers = H.HighsHashHelpers
 local HighsIntegers = H.HighsIntegers
 local setmetatable = setmetatable
-local table_sort = table.sort
 
 -- std::partition(first, last, pred) on v[first .. last - 1]: returns the
 -- position of the first element of the second group
@@ -143,18 +142,16 @@ function HighsObjectiveFunction:setupCliquePartition(globaldom, cliqueTable)
         cliquePartitionStart[p] = k
         vecResize(cliquePartitionStart, p + 1)
 
-        -- pdqsort of the binaries by (partition, hash): a total order, so any
-        -- correct sort gives the same result
-        local tmp = {}
-        for i = 0, self.numBinary - 1 do tmp[i + 1] = objectiveNonzeros[i] end
-        table_sort(tmp, function(i, j)
+        -- pdqsort of the binaries by (partition, hash): HiGHS's own pdqsort (in
+        -- Lua, so that it can give the frame back; table.sort's comparator
+        -- cannot yield), which also orders any ties as HiGHS does
+        H.pdqsort(objectiveNonzeros, 0, self.numBinary, function(i, j)
             local pi, hi_i, lo_i = partitionKey(colToPartition, i)
             local pj, hi_j, lo_j = partitionKey(colToPartition, j)
             if pi ~= pj then return pi < pj end
             if hi_i ~= hi_j then return hi_i < hi_j end
             return lo_i < lo_j
         end)
-        for i = 0, self.numBinary - 1 do objectiveNonzeros[i] = tmp[i + 1] end
 
         for i = 0, self.numBinary - 1 do self.objectiveVals[i] = model.col_cost_[objectiveNonzeros[i]] end
     end

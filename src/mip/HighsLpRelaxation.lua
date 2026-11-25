@@ -45,7 +45,8 @@ local HighsHashTable = H.HighsHashTable
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
-local math_abs, math_max, math_min, math_floor, math_ceil = math.abs, math.max, math.min, math.floor, math.ceil
+local math_abs, math_max, math_floor, math_ceil = math.abs, math.max, math.floor, math.ceil
+local stdmax, stdmin = H.stdmax, H.stdmin
 local setmetatable, getmetatable, rawequal, type = setmetatable, getmetatable, rawequal, type
 
 local HighsBasisStatus = H.HighsBasisStatus
@@ -499,6 +500,7 @@ function HighsLpRelaxation:computeBasicDegenerateDuals(threshold, localdom, glob
             if math_abs(solution.col_dual[var]) ~= 1.0 then break end
 
             k = k - 1
+            H.tick() -- (the port's yield point)
             lpsolver:getBasisInverseRowSparse(row, row_ep)
 
             local sign = solution.col_dual[var]
@@ -514,12 +516,12 @@ function HighsLpRelaxation:computeBasicDegenerateDuals(threshold, localdom, glob
                     local val = -sign * row_ep.array[iRow]
                     if val > 0 then
                         if solution.row_value[iRow] - lb > mipdata.feastol then
-                            degenerateColDual = math_min(degenerateColDual, -dual / val)
+                            degenerateColDual = stdmin(degenerateColDual, -dual / val)
                             if degenerateColDual < threshold then break end
                         end
                     else
                         if ub - solution.row_value[iRow] > mipdata.feastol then
-                            degenerateColDual = math_min(degenerateColDual, -dual / val)
+                            degenerateColDual = stdmin(degenerateColDual, -dual / val)
                             if degenerateColDual < threshold then break end
                         end
                     end
@@ -530,6 +532,7 @@ function HighsLpRelaxation:computeBasicDegenerateDuals(threshold, localdom, glob
 
             row_ap:clear()
             for i = 0, row_ep.count - 1 do
+                if i % 32 == 31 then H.tick() end -- (the port's yield point)
                 local iRow = row_ep.index[i]
 
                 local len, inds, vals, off = self:getRow(iRow)
@@ -552,12 +555,12 @@ function HighsLpRelaxation:computeBasicDegenerateDuals(threshold, localdom, glob
                         local val = sign * row_ap:getValue(iCol)
                         if val > mipdata.epsilon then
                             if solution.col_value[iCol] - lb > mipdata.feastol then
-                                degenerateColDual = math_min(degenerateColDual, -dual / val)
+                                degenerateColDual = stdmin(degenerateColDual, -dual / val)
                                 if degenerateColDual < threshold then break end
                             end
                         elseif val < -mipdata.epsilon then
                             if ub - solution.col_value[iCol] > mipdata.feastol then
-                                degenerateColDual = math_min(degenerateColDual, -dual / val)
+                                degenerateColDual = stdmin(degenerateColDual, -dual / val)
                                 if degenerateColDual < threshold then break end
                             end
                         end
@@ -676,11 +679,11 @@ function HighsLpRelaxation:computeBestEstimate(ps)
 
         local increase = HighsCDouble.new(0.0)
         local mipdata = self.mipsolver.mipdata_
-        local offset = mipdata.feastol * math_max(math_abs(self.objective), 1.0) / mipdata.integral_cols.n
+        local offset = mipdata.feastol * stdmax(math_abs(self.objective), 1.0) / mipdata.integral_cols.n
 
         for i = 0, fractionalints.n - 1 do
             local f = fractionalints[i]
-            increase:add(math_min(ps:getPseudocostUp(f.first, f.second, offset),
+            increase:add(stdmin(ps:getPseudocostUp(f.first, f.second, offset),
                 ps:getPseudocostDown(f.first, f.second, offset)))
         end
 
@@ -1025,6 +1028,7 @@ function HighsLpRelaxation:computeDualProof(globaldomain, upperbound, inds, vals
     local upper = HighsCDouble.new(upperbound)
 
     for i = 0, lp.num_row_ - 1 do
+        if i % 256 == 255 then H.tick() end -- (the port's yield point)
         -- @FlipRowDual row_dual[i] < 0 became row_dual[i] > 0
         if row_dual[i] > 0 then
             if lp.row_lower_[i] ~= -kHighsInf then
@@ -1050,6 +1054,7 @@ function HighsLpRelaxation:computeDualProof(globaldomain, upperbound, inds, vals
     local col_value = lpsolver:getSolution().col_value
     local termIsZero = H.termIsZero
     for i = 0, lp.num_col_ - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         repeat
             local start = a_matrix.start_[i]
             local finish = a_matrix.start_[i + 1]
@@ -1144,6 +1149,7 @@ function HighsLpRelaxation:storeDualInfProof()
     row_ap:clear()
 
     for i = 0, row_ep.count - 1 do
+        if i % 16 == 15 then H.tick() end -- (the port's yield point)
         repeat
             local iRow = row_ep.index[i]
             local weight = -row_ep.array[iRow]
@@ -1174,6 +1180,7 @@ function HighsLpRelaxation:storeDualInfProof()
     local termIsZero = H.termIsZero
     local nonzeros = row_ap:getNonzeros()
     for k = 0, nonzeros.n - 1 do
+        if k % 64 == 63 then H.tick() end -- (the port's yield point)
         local i = nonzeros[k]
         repeat
             local exactVal = row_ap:getValueCDouble(i)
@@ -1301,7 +1308,7 @@ function HighsLpRelaxation:setObjectiveLimit(objlim)
     if mipdata.objectiveFunction:isIntegral() then
         offset = 0.5 / mipdata.objectiveFunction:integralScale()
     else
-        offset = math_max(1000.0 * mipdata.feastol, math_abs(objlim) * kHighsTiny)
+        offset = stdmax(1000.0 * mipdata.feastol, math_abs(objlim) * kHighsTiny)
     end
 
     self.lpsolver:setOptionValue("objective_bound", objlim + offset)
@@ -1313,7 +1320,7 @@ function HighsLpRelaxation:run(resolve_on_error)
     local mipsolver = self.mipsolver
     local mipdata = mipsolver.mipdata_
     local info = lpsolver:getInfo()
-    local this_time_limit = math_max(lpsolver:getRunTime() + mipsolver.options_mip_.time_limit -
+    local this_time_limit = stdmax(lpsolver:getRunTime() + mipsolver.options_mip_.time_limit -
         mipTimerRead(mipsolver), 0.0)
     lpsolver:setOptionValue("time_limit", this_time_limit)
     -- lpsolver.setOptionValue("output_flag", true);
@@ -1362,6 +1369,7 @@ function HighsLpRelaxation:run(resolve_on_error)
     end
     -- Revert the value of lpsolver.options_.solver
     lpsolver:setOptionValue("solver", solver)
+    H.tick() -- (the port's yield point)
     -- (the "MIP-Timing: finish first LP solve" log line is dropped)
     self.solved_first_lp = true
     local itercount = -1
@@ -1501,6 +1509,7 @@ function HighsLpRelaxation:resolveLp(domain)
         solveagain = false
         if domain then self:flushDomain(domain) end
         self.status = self:run()
+        H.tick() -- (the port's yield point)
         local status = self.status
 
         if status == Status.kUnscaledInfeasible or status == Status.kUnscaledDualFeasible or
@@ -1522,12 +1531,13 @@ function HighsLpRelaxation:resolveLp(domain)
             local fractionality = H.fractionality
             local integral_cols = mipdata.integral_cols
             for p = 0, integral_cols.n - 1 do
+                if p % 64 == 63 then H.tick() end -- (the port's yield point)
                 local i = integral_cols[p]
                 repeat
                     -- for the fractionality we assume that LP bounds are not violated
                     -- bounds that are violated by the unscaled LP are indicated by the
                     -- return status already
-                    local val = math_max(math_min(sol.col_value[i], lpsolver:getLp().col_upper_[i]),
+                    local val = stdmax(stdmin(sol.col_value[i], lpsolver:getLp().col_upper_[i]),
                         lpsolver:getLp().col_lower_[i])
 
                     if fractionality(val) > mipdata.feastol then
@@ -1584,7 +1594,7 @@ function HighsLpRelaxation:resolveLp(domain)
                         local glb = globaldom.col_lower_[i]
                         local gub = globaldom.col_upper_[i]
 
-                        if math_min(gub - sol.col_value[i], sol.col_value[i] - glb) <= mipdata.feastol then break end
+                        if stdmin(gub - sol.col_value[i], sol.col_value[i] - glb) <= mipdata.feastol then break end
 
                         local matrix = lpsolver:getLp().a_matrix_
                         local colStart = matrix.start_[i] +
@@ -1623,6 +1633,7 @@ function HighsLpRelaxation:resolveLp(domain)
                     local roundsol = vecCopy(sol.col_value)
 
                     for k = 0, fractionalints.n - 1 do
+                        if k % 128 == 127 then H.tick() end -- (the port's yield point)
                         local fracint = fractionalints[k]
                         -- get column index
                         local col = fracint.first
@@ -1630,12 +1641,12 @@ function HighsLpRelaxation:resolveLp(domain)
                         if mipdata.uplocks[col] == 0 and (mipsolver:colCost(col) < 0 or mipdata.downlocks[col] ~= 0) then
                             -- round up
                             local col_upper = lpsolver:getLp().col_upper_[col]
-                            roundsol[col] = math_min(math_ceil(fracint.second - mipdata.feastol),
+                            roundsol[col] = stdmin(math_ceil(fracint.second - mipdata.feastol),
                                 col_upper == kHighsInf and kHighsInf or math_floor(col_upper + mipdata.feastol))
                         else
                             -- round down
                             local col_lower = lpsolver:getLp().col_lower_[col]
-                            roundsol[col] = math_max(math_floor(fracint.second + mipdata.feastol),
+                            roundsol[col] = stdmax(math_floor(fracint.second + mipdata.feastol),
                                 col_lower == -kHighsInf and -kHighsInf or math_ceil(col_lower - mipdata.feastol))
                         end
                     end
@@ -1650,6 +1661,7 @@ function HighsLpRelaxation:resolveLp(domain)
                     end
 
                     for i = 0, mipsolver:numCol() - 1 do
+                        if i % 256 == 255 then H.tick() end -- (the port's yield point)
                         objsum:add(HighsCDouble.new(roundsol[i]) * mipsolver:colCost(i))
                     end
 
@@ -1662,6 +1674,7 @@ function HighsLpRelaxation:resolveLp(domain)
                 end
 
                 for i = 0, mipsolver:numCol() - 1 do
+                    if i % 256 == 255 then H.tick() end -- (the port's yield point)
                     objsum:add(HighsCDouble.new(sol.col_value[i]) * mipsolver:colCost(i))
                 end
 
@@ -1669,6 +1682,7 @@ function HighsLpRelaxation:resolveLp(domain)
                     local fixSol = vecCopy(sol.col_value)
                     local lp = lpsolver:getLp()
                     for i = 0, mipsolver:numCol() - 1 do
+                        if i % 256 == 255 then H.tick() end -- (the port's yield point)
                         if fixSol[i] < lp.col_lower_[i] then
                             fixSol[i] = lp.col_lower_[i]
                         elseif fixSol[i] > lp.col_upper_[i] then

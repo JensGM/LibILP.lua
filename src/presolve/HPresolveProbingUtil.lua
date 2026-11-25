@@ -33,6 +33,8 @@ function HPresolve:normaliseCliqueRows(postsolve_stack)
     -- struct nonZero: { index = , value = , complementation = , position = }
 
     -- update is changed in place
+    ---@param scale number
+    ---@param update HighsCDouble
     local function transformRow(row, nzs, scale, update)
         H.vecClear(nzs)
         update:set(0.0)
@@ -97,8 +99,8 @@ function HPresolve:normaliseCliqueRows(postsolve_stack)
             local maxAbsCoef = -kHighsInf
             for k = 0, rowpositions.n - 1 do
                 local absCoef = math_abs(Avalue[rowpositions[k]])
-                minAbsCoef = math.min(minAbsCoef, absCoef)
-                maxAbsCoef = math.max(maxAbsCoef, absCoef)
+                minAbsCoef = H.stdmin(minAbsCoef, absCoef)
+                maxAbsCoef = H.stdmax(maxAbsCoef, absCoef)
             end
             if (HighsCDouble.new(maxAbsCoef) / HighsCDouble.new(minAbsCoef)):gt(maxDynamism) then break end
 
@@ -203,6 +205,7 @@ function HPresolve:prepareProbing(postsolve_stack, firstCall)
     local result
 
     self:shrinkProblem(postsolve_stack)
+    H.tick() -- (the port's yield point)
 
     -- first call?
     firstCall = not mipdata.cliquesExtracted
@@ -214,7 +217,9 @@ function HPresolve:prepareProbing(postsolve_stack, firstCall)
         if result ~= Result.kOk then return result, firstCall end
     end
 
+    H.tick() -- (the port's yield point)
     self:toCSC(model.a_matrix_.value_, model.a_matrix_.index_, model.a_matrix_.start_)
+    H.tick() -- (the port's yield point)
     self:okFromCSC(model.a_matrix_.value_, model.a_matrix_.index_, model.a_matrix_.start_)
 
     cliquetable:setMaxEntries(self:numNonzeros())
@@ -225,6 +230,7 @@ function HPresolve:prepareProbing(postsolve_stack, firstCall)
     local hugeBound = self.primal_feastol / kHighsTiny
     local implColLower, implColUpper = self.implColLower, self.implColUpper
     for i = 0, model.num_col_ - 1 do
+        if i % 64 == 63 then H.tick() end -- (the port's yield point)
         if math_abs(implColLower[i]) <= hugeBound and implColLower[i] > model.col_lower_[i] then
             result = self:changeColLower(i, implColLower[i])
             if result ~= Result.kOk then return result, firstCall end
@@ -237,7 +243,9 @@ function HPresolve:prepareProbing(postsolve_stack, firstCall)
     end
 
     -- prepare for domain propagation
+    H.tick() -- (the port's yield point)
     mipdata:setupDomainPropagation()
+    H.tick() -- (the port's yield point)
     -- (the C++ assigns a new HighsDomain to getDomain(), so the reference
     -- `domain` sees it; HighsMipSolverData.lua replaces the object, so the
     -- reference is read again)
@@ -253,6 +261,7 @@ function HPresolve:prepareProbing(postsolve_stack, firstCall)
         mipdata.cliquesExtracted = true
 
         cliquetable:extractCliques(mipsolver)
+        H.tick() -- (the port's yield point)
         if domain:infeasible() then return Result.kPrimalInfeasible, firstCall end
 
         -- during presolve we keep the objective upper bound without the current

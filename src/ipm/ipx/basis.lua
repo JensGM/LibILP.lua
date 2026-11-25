@@ -32,7 +32,7 @@ local INFINITY = huge
 local vec, vecNew, vecPush, vecPop, vecCopy = H.vec, H.vecNew, H.vecPush, H.vecPop, H.vecCopy
 local max = Ipx.max
 local isfinite = Ipx.isfinite
-local function isinf(x) return x == huge or x == -huge end
+local isinf = H.isinf -- (NaN-safe in the game: util/HighsVec)
 
 local Basis = {}
 Basis.__index = Basis
@@ -93,6 +93,7 @@ function Basis.new(control, model)
     H.vecResize(self.map2basis_, n + m, 0)
     if control:lu_kernel() <= 0 then
         self.lu_ = Ipx.BasicLu.new(control, m)
+        if control.exception_ then return self end -- (BasicLu threw: see basiclu_wrapper.lua)
     else
         local lu = Ipx.BasicLuKernel.new()
         self.lu_ = Ipx.ForrestTomlin.new(control, m, lu)

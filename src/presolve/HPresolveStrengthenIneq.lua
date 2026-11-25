@@ -44,6 +44,7 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
     local check_time_frequency = 100
 
     for row = 0, model.num_row_ - 1 do
+        H.tick() -- (the port's yield point)
         -- (`continue` in the C++ is a break out of this repeat ... until true block)
         repeat
             if rowsize[row] <= 1 then break end
@@ -146,8 +147,9 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
                 break
             end
 
-            local smallVal = math_max(100 * primal_feastol, primal_feastol * maxviolation:double())
+            local smallVal = H.stdmax(100 * primal_feastol, primal_feastol * maxviolation:double())
             while true do
+                H.tick() -- (the port's yield point)
                 if (maxviolation - continuouscontribution - smallcontribution):le(smallVal) or indices.n == 0 then
                     break
                 end
@@ -165,6 +167,7 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
                 H.vecClear(cover)
 
                 for i = indices.n, 1, -1 do
+                    if i % 32 == 0 then H.tick() end -- (the port's yield point)
                     local index = indices[i - 1]
                     local delta = upper[index] * reducedcost[index]
 
@@ -250,6 +253,8 @@ function HPresolve:strengthenInequalities(postsolve_stack, num_strengthened)
             if indices.n == 0 then break end
 
             -- rhs is changed in place
+            ---@param rhs HighsCDouble
+            ---@param direction number
             local function updateNonZeros(row, rhs, direction)
                 for t = 0, indices.n - 1 do
                     local i = indices[t]

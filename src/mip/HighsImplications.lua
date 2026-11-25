@@ -1277,26 +1277,33 @@ function HighsImplications:applyImplications(domain, col, val)
     local Reason = H.HighsDomain.Reason
     local kContinuous = H.HighsVarType.kContinuous
     local visited = 0 -- (passes since the last yield point)
+    -- domain is the HighsDomain whose changeBound calls this (its only
+    -- caller): its isFixed, infeasible, feastol and variableType are read as
+    -- their bodies, feastol() once (mipdata_.feastol, which nothing here
+    -- changes); variableType goes to mipsolver:variableType as it does
+    local feastol = domain:feastol()
+    local mipsolver = domain.mipsolver
+    local col_lower_, col_upper_ = domain.col_lower_, domain.col_upper_
     local checkImplication = function(implcol, implic)
         visited = visited + 1
         if visited % 16 == 0 then H.tick() end -- (the port's yield point)
-        if domain:isFixed(implcol) then return false end
-        local isint = domain:variableType(implcol) ~= kContinuous
+        if col_lower_[implcol] == col_upper_[implcol] then return false end -- domain:isFixed(implcol)
+        local isint = mipsolver:variableType(implcol) ~= kContinuous
         -- Directly change bounds on all integer columns. Only change continuous
         -- columns that fix the column, as changing their domains risks
         -- suppressing further bound changes found in propagation, e.g.,
         -- change [0, 100] -> [0, 50], propagation could tighten to [0, 48], but
         -- such a tightening would not be applied due to min boundRange improvement.
-        if (not isint and implic.lb > domain.col_upper_[implcol] - domain:feastol()) or
-            (isint and implic.lb > domain.col_lower_[implcol] + domain:feastol()) then
+        if (not isint and implic.lb > col_upper_[implcol] - feastol) or
+            (isint and implic.lb > col_lower_[implcol] + feastol) then
             domain:changeBound(HighsBoundType.kLower, implcol, implic.lb, Reason.cliqueTable(col, val))
-            if domain:infeasible() then return true end
+            if domain.infeasible_ then return true end
         end
-        if (not isint and implic.ub < domain.col_lower_[implcol] + domain:feastol()) or
-            (isint and implic.ub < domain.col_upper_[implcol] - domain:feastol()) then
+        if (not isint and implic.ub < col_lower_[implcol] + feastol) or
+            (isint and implic.ub < col_upper_[implcol] - feastol) then
             domain:changeBound(HighsBoundType.kUpper, implcol, implic.ub, Reason.cliqueTable(col, val))
         end
-        return domain:infeasible()
+        return domain.infeasible_
     end
 
     self.implications[2 * col + val]:for_each(checkImplication)

@@ -66,6 +66,13 @@ local factor = 134217729 -- (HighsCDouble's split factor, double((1 << 27) + 1))
 local kHighsInf = H.kHighsInf
 local kHighsIInf = H.kHighsIInf
 local kHighsTiny = H.kHighsTiny
+-- split(kHighsTiny) (HighsCDouble's): the same two numbers at every call, made once
+local tinyB1, tinyB2
+do
+    local s = factor * kHighsTiny
+    tinyB1 = s - (s - kHighsTiny)
+    tinyB2 = kHighsTiny - tinyB1
+end
 local kHighsInvMacheps = H.kHighsInvMacheps
 local kLower = H.HighsBoundType.kLower
 local kUpper = H.HighsBoundType.kUpper
@@ -2235,6 +2242,59 @@ function HighsDomain:adjustedLb(col, boundVal) return adjustedLbPair(self, col, 
 --                            HighsDomainChange* boundchgs) const
 -- Rindex, Rvalue from position Roffset; boundchgs written from position boundchgsOffset
 ---@param Rlen integer
+-- For propagateRowUpper/Lower: boundVal = (Rside - resact) / val with resact
+-- = (rhi, rlo), and whether (HighsCDouble.abs(boundVal) * kHighsTiny):gt(feastol)
+-- is false; returns boundVal's hi, lo and that flag. The bodies of
+-- pairNumMinus, pairDivNum, pairAbs and pairTimesNum written out in turn (the
+-- split of the constant kHighsTiny is made once, at load).
+local function rowBoundVal(Rside, rhi, rlo, val, feastol)
+    -- pairNumMinus(Rside, rhi, rlo)
+    local nhi, nlo = -rhi, -rlo
+    local x = nhi + Rside
+    local z = x - nhi
+    local bhi, blo = x, ((nhi - (x - z)) + (Rside - z)) + nlo
+    -- pairDivNum(bhi, blo, val)
+    local dhi, dlo = bhi / val, blo / val
+    local th = dhi * val
+    local s = factor * dhi
+    local a1 = s - (s - dhi)
+    local a2 = dhi - a1
+    s = factor * val
+    local b1 = s - (s - val)
+    local b2 = val - b1
+    local tl = a2 * b2 - (((th - a1 * b1) - a2 * b1) - a1 * b2)
+    local c = dlo * val
+    x = c + th
+    z = x - c
+    tl = tl + ((c - (x - z)) + (th - z))
+    th = x
+    local b = -bhi
+    x = th + b
+    z = x - th
+    local chi = x
+    local clo = ((th - (x - z)) + (b - z)) + tl - blo
+    chi = chi / val
+    clo = clo / val
+    b = -chi
+    x = dhi + b
+    z = x - dhi
+    bhi, blo = x, ((dhi - (x - z)) + (b - z)) + dlo - clo
+    -- pairAbs(bhi, blo)
+    local ahi, alo = bhi, blo
+    if ahi + alo < 0 then ahi, alo = -ahi, -alo end
+    -- pairTimesNum(ahi, alo, kHighsTiny)
+    local hi = ahi * kHighsTiny
+    s = factor * ahi
+    a1 = s - (s - ahi)
+    a2 = ahi - a1
+    local lo = a2 * tinyB2 - (((hi - a1 * tinyB1) - a2 * tinyB1) - a1 * tinyB2)
+    c = alo * kHighsTiny
+    x = c + hi
+    z = x - c
+    ahi, alo = x, lo + ((c - (x - z)) + (hi - z))
+    return bhi, blo, not (ahi + alo > feastol)
+end
+
 ---@param Rupper number
 ---@param minactivity HighsCDouble
 ---@param ninfmin integer
@@ -2254,7 +2314,33 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
         ---@type number
         local val = Rvalue[Roffset + i]
         local rhi, rlo -- minresact
-        local chi, clo = activityContributionMinPair(val, col_lower_[col], col_upper_[col])
+        -- chi, clo = activityContributionMinPair(val, col_lower_[col], col_upper_[col]), written out
+        local chi, clo
+        local bnd, infinite
+        if val < 0 then
+            bnd = col_upper_[col]
+            infinite = bnd == kHighsInf
+        else
+            bnd = col_lower_[col]
+            infinite = bnd == -kHighsInf
+        end
+        if infinite then
+            chi, clo = -kHighsInf, 0.0
+        else
+            -- pairTimesNum(bnd, 0.0, val)
+            local hi = bnd * val
+            local s = factor * bnd
+            local a1 = s - (s - bnd)
+            local a2 = bnd - a1
+            s = factor * val
+            local b1 = s - (s - val)
+            local b2 = val - b1
+            local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+            local c = 0.0 * val
+            local x = c + hi
+            local z = x - c
+            chi, clo = x, lo + ((c - (x - z)) + (hi - z))
+        end
         local skip = false
         if ninfmin == 1 then
             if chi + clo ~= -kHighsInf then -- actcontribution:ne(-kHighsInf)
@@ -2263,18 +2349,19 @@ function HighsDomain:propagateRowUpper(Rindex, Rvalue, Rlen, Rupper, minactivity
                 rhi, rlo = minactivity.hi, minactivity.lo
             end
         else
-            rhi, rlo = pairMinus(minactivity.hi, minactivity.lo, chi, clo)
+            -- pairMinus(minactivity.hi, minactivity.lo, chi, clo), written out
+            local mhi = minactivity.hi
+            local b = -chi
+            local x = mhi + b
+            local z = x - mhi
+            rhi, rlo = x, ((mhi - (x - z)) + (b - z)) + minactivity.lo - clo
         end
 
         if not skip then
-            -- boundVal = (Rupper - minresact) / val
-            local bhi, blo = pairNumMinus(Rupper, rhi, rlo)
-            bhi, blo = pairDivNum(bhi, blo, val)
-            -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local ahi, alo = bhi, blo -- pairAbs(bhi, blo)
-            if ahi + alo < 0 then ahi, alo = -ahi, -alo end
-            ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
-            if not (ahi + alo > feastol) then
+            -- boundVal = (Rupper - minresact) / val, and
+            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
+            local bhi, blo, small = rowBoundVal(Rupper, rhi, rlo, val, feastol)
+            if small then
                 if val > 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
@@ -2315,7 +2402,33 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
         ---@type number
         local val = Rvalue[Roffset + i]
         local rhi, rlo -- maxresact
-        local chi, clo = activityContributionMaxPair(val, col_lower_[col], col_upper_[col])
+        -- chi, clo = activityContributionMaxPair(val, col_lower_[col], col_upper_[col]), written out
+        local chi, clo
+        local bnd, infinite
+        if val < 0 then
+            bnd = col_lower_[col]
+            infinite = bnd == -kHighsInf
+        else
+            bnd = col_upper_[col]
+            infinite = bnd == kHighsInf
+        end
+        if infinite then
+            chi, clo = kHighsInf, 0.0
+        else
+            -- pairTimesNum(bnd, 0.0, val)
+            local hi = bnd * val
+            local s = factor * bnd
+            local a1 = s - (s - bnd)
+            local a2 = bnd - a1
+            s = factor * val
+            local b1 = s - (s - val)
+            local b2 = val - b1
+            local lo = a2 * b2 - (((hi - a1 * b1) - a2 * b1) - a1 * b2)
+            local c = 0.0 * val
+            local x = c + hi
+            local z = x - c
+            chi, clo = x, lo + ((c - (x - z)) + (hi - z))
+        end
         local skip = false
         if ninfmax == 1 then
             if chi + clo ~= kHighsInf then -- actcontribution:ne(kHighsInf)
@@ -2324,18 +2437,19 @@ function HighsDomain:propagateRowLower(Rindex, Rvalue, Rlen, Rlower, maxactivity
                 rhi, rlo = maxactivity.hi, maxactivity.lo
             end
         else
-            rhi, rlo = pairMinus(maxactivity.hi, maxactivity.lo, chi, clo)
+            -- pairMinus(maxactivity.hi, maxactivity.lo, chi, clo), written out
+            local mhi = maxactivity.hi
+            local b = -chi
+            local x = mhi + b
+            local z = x - mhi
+            rhi, rlo = x, ((mhi - (x - z)) + (b - z)) + maxactivity.lo - clo
         end
 
         if not skip then
-            -- boundVal = (Rlower - maxresact) / val
-            local bhi, blo = pairNumMinus(Rlower, rhi, rlo)
-            bhi, blo = pairDivNum(bhi, blo, val)
-            -- (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
-            local ahi, alo = bhi, blo -- pairAbs(bhi, blo)
-            if ahi + alo < 0 then ahi, alo = -ahi, -alo end
-            ahi, alo = pairTimesNum(ahi, alo, kHighsTiny)
-            if not (ahi + alo > feastol) then
+            -- boundVal = (Rlower - maxresact) / val, and
+            -- not (HighsCDouble.abs(boundVal) * kHighsTiny):gt(self:feastol())
+            local bhi, blo, small = rowBoundVal(Rlower, rhi, rlo, val, feastol)
+            if small then
                 if val < 0 then
                     local bound, accept = adjustedUbPair(self, col, bhi, blo)
                     if accept then
@@ -3128,36 +3242,37 @@ local function resetNumChangedBounds(v, n)
     end
 end
 
+-- propagate's lambda havePropagationRows (it captures only this)
+local function havePropagationRows(self)
+    if self.propagateinds_.n ~= 0 then return true end
+
+    if self.objProp_:isActive() and self.objProp_:shouldBePropagated() then return true end
+
+    for k = 0, self.cutpoolpropagation.n - 1 do
+        if self.cutpoolpropagation[k].propagatecutinds_.n ~= 0 then return true end
+    end
+
+    for k = 0, self.conflictPoolPropagation.n - 1 do
+        if self.conflictPoolPropagation[k].propagateConflictInds_.n ~= 0 then return true end
+    end
+
+    if not self.infeasible_ and self.dualFixProbingPropagation:isActive() then return true end
+
+    return false
+end
+
 function HighsDomain:propagate()
     local propagateinds = vec()
     local mipsolver = self.mipsolver
     local mipdata_ = mipsolver.mipdata_
 
-    local function havePropagationRows()
-        if self.propagateinds_.n ~= 0 then return true end
-
-        if self.objProp_:isActive() and self.objProp_:shouldBePropagated() then return true end
-
-        for k = 0, self.cutpoolpropagation.n - 1 do
-            if self.cutpoolpropagation[k].propagatecutinds_.n ~= 0 then return true end
-        end
-
-        for k = 0, self.conflictPoolPropagation.n - 1 do
-            if self.conflictPoolPropagation[k].propagateConflictInds_.n ~= 0 then return true end
-        end
-
-        if not self.infeasible_ and self.dualFixProbingPropagation:isActive() then return true end
-
-        return false
-    end
-
-    if not havePropagationRows() then return false end
+    if not havePropagationRows(self) then return false end
 
     -- std::unique_ptr<HighsDomainChange[]> changedbounds(new HighsDomainChange[changedboundsize]):
     -- a table; its entries are written before they are read
     local changedbounds = {}
 
-    while havePropagationRows() do
+    while havePropagationRows(self) do
         H.tick() -- (the port's yield point)
         if self.objProp_:isActive() then self.objProp_:propagate() end
 
@@ -3190,7 +3305,9 @@ function HighsDomain:propagate()
                 resetNumChangedBounds(propRowNumChangedBounds_, numproprows)
                 propRowNumChangedBounds_.n = numproprows
 
-                local function propagateIndex(k)
+                for k = 0, numproprows - 1 do
+                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
+                    -- propagateIndex(k): the C++ lambda's body, in place
                     local i = propagateinds[k]
                     local start = mipdata_.ARstart_[i]
                     local end_ = mipdata_.ARstart_[i + 1]
@@ -3217,11 +3334,6 @@ function HighsDomain:propagate()
                     end
 
                     if recomputeCapThreshold then self:recomputeCapacityThreshold(i) end
-                end
-
-                for k = 0, numproprows - 1 do
-                    if k % 16 == 15 then H.tick() end -- (the port's yield point)
-                    propagateIndex(k)
                 end
 
                 for k = 0, numproprows - 1 do
@@ -3275,24 +3387,22 @@ function HighsDomain:propagate()
                     resetNumChangedBounds(propRowNumChangedBounds_, numproprows)
                     propRowNumChangedBounds_.n = numproprows
 
-                    local function propagateIndex(k)
-                        local i = propagateinds[k]
-                        -- first check if cut is marked as deleted
-                        if band(cutpoolprop.propagatecutflags_[i], 2) ~= 0 then return end
-
-                        local Rlen, Rindex, Rvalue, Roffset = cutpoolprop.cutpool:getCut(i)
-                        cutpoolprop.activitycuts_[i]:renormalize()
-
-                        propRowNumChangedBounds_[k].first = self:propagateRowUpper(Rindex, Rvalue, Rlen,
-                            cutpoolprop.cutpool:getRhs()[i], cutpoolprop.activitycuts_[i], cutpoolprop.activitycutsinf_[i],
-                            changedbounds, Roffset, cutpoolprop.cutpool:getMatrix():getRowStart(i))
-
-                        cutpoolprop:recomputeCapacityThreshold(i)
-                    end
-
                     for k = 0, numproprows - 1 do
                         if k % 16 == 15 then H.tick() end -- (the port's yield point)
-                        propagateIndex(k)
+                        -- propagateIndex(k): the C++ lambda's body, in place
+                        local i = propagateinds[k]
+                        -- first check if cut is marked as deleted (the lambda returns if so)
+                        if not (band(cutpoolprop.propagatecutflags_[i], 2) ~= 0) then
+                            local Rlen, Rindex, Rvalue, Roffset = cutpoolprop.cutpool:getCut(i)
+                            cutpoolprop.activitycuts_[i]:renormalize()
+
+                            propRowNumChangedBounds_[k].first = self:propagateRowUpper(Rindex, Rvalue, Rlen,
+                                cutpoolprop.cutpool:getRhs()[i], cutpoolprop.activitycuts_[i],
+                                cutpoolprop.activitycutsinf_[i], changedbounds, Roffset,
+                                cutpoolprop.cutpool:getMatrix():getRowStart(i))
+
+                            cutpoolprop:recomputeCapacityThreshold(i)
+                        end
                     end
 
                     for k = 0, numproprows - 1 do
@@ -3321,7 +3431,7 @@ function HighsDomain:propagate()
         if not self.infeasible_ and self.dualFixProbingPropagation:isActive() then
             self.dualFixProbingPropagation:propagate()
         end
-        if not self.infeasible_ and self.dualFixProbingPropagation:isEnabled() and not havePropagationRows() then
+        if not self.infeasible_ and self.dualFixProbingPropagation:isEnabled() and not havePropagationRows(self) then
             self.dualFixProbingPropagation:propagateZeroCosts()
         end
     end

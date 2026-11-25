@@ -56,7 +56,7 @@
 --   * Coroutines yield only inside calls (H.tick), which forget everything.
 
 local P2 = {}
-P2.ALL = { "ginline", "cse", "fwd" }
+P2.ALL = { "ginline", "cse", "fwd" } -- (xinline, below, only when named: --passes2=xinline,cse,fwd)
 
 local format = string.format
 
@@ -116,7 +116,7 @@ P2.METAMETHODS = {
     "src/util/HighsCDouble.lua: HighsCDouble.__lt = HighsCDouble.lt",
     "src/util/HighsCDouble.lua: HighsCDouble.__mul = function(a, b)",
     "src/util/HighsCDouble.lua: HighsCDouble.__sub = function(a, b)",
-    "src/util/HighsCDouble.lua: HighsCDouble.__unm = function(a) return new(-a.hi, -a.lo) end",
+    "src/util/HighsCDouble.lua: HighsCDouble.__unm = function(a) return setmetatable({ hi = -a.hi, lo = -a.lo }, HighsCDouble) end",
     "src/util/HighsSparseMatrix.lua: HighsSparseMatrix.__eq = HighsSparseMatrix.equal",
     "tests/conform.lua: __index = function(_, key)",
     "tests/conform.lua: __index = function(_, key) onRead(key) return nil end,",
@@ -706,6 +706,8 @@ local function isDecl(t) return type(t) == "table" and t.k == nil and t.id ~= ni
 local function copyTree(n, line, map)
     if type(n) ~= "table" then return n end
     if isDecl(n) then return map[n] or n end
+    -- (xinline) a local holding a literal: the literal
+    if n.k == "Name" and n.decl and map[n.decl] and map[n.decl].literal then return copyTree(map[n.decl].literal, line, {}) end
     local c = {}
     for key, v in pairs(n) do
         if LINE_FIELDS[key] and type(v) == "number" then c[key] = line
@@ -1155,6 +1157,1278 @@ local function ginlineFile(ast, ctx, report)
 end
 
 ---------------------------------------------------------------------------
+-- xinline: inlining at calls, with a guard where the callee can be replaced
+--
+-- It removes calls of small functions where ginline (above) does not reach:
+--
+--   * methods and functions `function A:m(...)` / `function A.m(...)` defined
+--     once in the main chunk of ANY file (A a local of that chunk), at the
+--     calls `o:m(args)` (o any expression: it is evaluated first into a
+--     local, as the call evaluates it first) and `B.m(args)` (B a local) of
+--     every file. Each site keeps the call's own lookup and inlines the body
+--     only when the looked-up function IS the one whose body it is:
+--
+--         local _r                          (if the value is used)
+--         do local _m = o.m                 (the lookup the call makes)
+--            if _m == C1 then BODY1         (C1: the function defined at A.m)
+--            elseif _m == C2 then BODY2     (another definition of a method m)
+--            else _r = _m(o, args) end      (anything else: the call, made
+--         end                                with the function looked up)
+--
+--     C is the defined function itself: in the defining file a file-level
+--     local set right after the definition (`_p2c_m = A.m`, as ginline does);
+--     from another file an entry of a registry table shared by the build's
+--     files (`__xir[k]`, written right after the definition, `__xir[k] = A.m`;
+--     every entry holds the registry itself until then, which no lookup can
+--     return). Whatever a test or another file puts into A, into o's class
+--     or into o, the inlined body runs exactly when the call would have run
+--     that very function, and the call runs otherwise.
+--   * local functions never assigned (`local function f` with no `f = ...`
+--     anywhere), at the calls `f(args)` in the scope where f means that
+--     function: no guard is needed, f cannot be anything else.
+--   * bodies with early returns: `if c then return e end; rest` is the same
+--     as `if c then return e else rest end`; the rest of a block is moved
+--     into the branches that do not end in a return until every return is
+--     the last statement of its block (a return inside a loop, or in a `do`
+--     block followed by more statements, leaves the function as it is).
+--
+-- The body (at most XI_MAX statements after that, no varargs, no nested
+-- function, every return with at most one value, no call of error, assert,
+-- debug, getfenv, setfenv or notPorted: they depend on the stack) is
+-- copied with its locals renamed and its returns made assignments to _r. Its
+-- free names must mean the same at the site: a local of the same file that
+-- the site sees under the same declaration, a global the site does not
+-- shadow, or, from another file, a file-level local never assigned whose
+-- value is fixed when the library has loaded: LibILP.highs itself, a field
+-- H.x that the build's load facts show fixed before both files load (the
+-- facts of `localise`), or a standard library function (`math.abs`,
+-- `type`...; the library never writes a global). At the site such a name is
+-- a local of the site's file holding the same value (one is added at the
+-- top of the file where there is none).
+--
+-- Sites, operands hoisted, the one-value rule and the limits are ginline's
+-- (the call must be the first thing its statement does after operands that
+-- are hoisted into locals in their order of evaluation; positions where all
+-- values are kept are not sites). Upvalues stay within 58 per function and
+-- active locals within 180; a file whose result does not compile keeps its
+-- input text.
+---------------------------------------------------------------------------
+local XI_MAX = 12
+local XI_CHAIN = 3
+local XI_DEPTH = 2
+local XI_PROFILE, XI_HOT = nil, 10000 -- (xprofile=, xhot=: see P2.setup)
+local XI = nil -- the whole-program facts (P2.prepare)
+
+-- cmath (with xinline: --passes2=xinline,cmath,...): math.abs(x), math.floor(x)
+-- and math.ceil(x) written out in Lua where that gives the same number for
+-- every double, and the C function called where it does not (the result
+-- would be NaN). XX is the argument (a local), RR the result, FF the
+-- function as the call named it. The NaN test is H.isnan's, which is right
+-- under both IEEE comparisons and the game's (where every comparison with a
+-- NaN is true, `~=` false). Why each is exact (n, r, u doubles; Lua 5.1's
+-- a % b is a - floor(a/b)*b, in C, on doubles):
+--   abs:   n = 0 - x is -x exactly, and +0 for x = +0 or -0; NaN only for
+--          x NaN. n >= 0 (x <= 0) gives n = |x| (+0 for both zeros, as fabs);
+--          n < 0 (x > 0) gives -n = x. x = +-inf: n = -+inf, the result +inf.
+--   floor: x % 1 = x - floor(x) rounded; x - (x % 1) is floor(x) exactly for
+--          every finite x: for x >= 0, x - floor(x) is exact (Sterbenz, or
+--          floor(x) = 0); for x < 0 not an integer, f = floor(x) <= -1 and the
+--          rounding error of d = x - f in (0, 1] is at most 2^-54, so
+--          x - fl(d) = f + e with |e| <= 2^-54 rounds to f (ulp(f) >= 2^-52
+--          above and below f's binade edge, a tie at 2^-54 goes to the even
+--          f); x integral (|x| >= 2^52 included): x % 1 = +0 and x - 0 = x,
+--          -0 - (+0) = -0 included. x = +-inf or NaN: NaN, so the C function.
+--   ceil:  -floor(-x), with the floor above on u = -x (ceil(-0.5) = -0 as C's).
+-- A non-number argument: a numeric string is converted by the arithmetic as
+-- by luaL_checknumber; anything else raises an error, as the C function does
+-- (a table with __sub/__unm makes a table, which the next comparison with a
+-- number refuses; no metatable of the library defines __mod: the audit of
+-- passes2 sees every metamethod definition), only with another message.
+-- tools/cmathdiff.lua checks every formula against the C function on
+-- millions of doubles, under both comparison semantics (lua-5.1 and the
+-- game-like build of tests/lua51/README.md).
+local CMATH_TEXT = {
+    abs = "local NN = 0 - XX if NN ~= NN or (NN == 0 and NN == 1) then RR = FF(XX) elseif NN >= 0 then RR = NN else RR = -NN end",
+    floor = "RR = XX - XX % 1 if RR ~= RR or (RR == 0 and RR == 1) then RR = FF(XX) end",
+    ceil = "local UU = -XX RR = -(UU - UU % 1) if RR ~= RR or (RR == 0 and RR == 1) then RR = FF(XX) end",
+}
+P2.CMATH_TEXT = CMATH_TEXT
+
+local STD_LIBS = { math = true, string = true, table = true, bit = true, coroutine = true }
+local STD_GLOBALS = { type = true, setmetatable = true, getmetatable = true, rawget = true, rawset = true, rawequal = true,
+    select = true, next = true, pairs = true, ipairs = true, tostring = true, tonumber = true, unpack = true, pcall = true }
+local FORBIDDEN_FREE = { error = true, assert = true, debug = true, getfenv = true, setfenv = true }
+
+-- file-level locals never assigned, with what they hold: "H" (LibILP.highs),
+-- "H.x", "G.math.abs", "G.type"
+local function aliasDescriptors(ast)
+    local desc = {}
+    for _, s in ipairs(ast.body) do
+        if s.k == "Local" and #s.names == #s.exprs then
+            for i, d in ipairs(s.names) do
+                local e = s.exprs[i]
+                if d.writes == 0 and not d.upWrites then
+                    if e.k == "Index" and e.dot and e.obj.k == "Name" and not e.obj.decl and e.obj.name == "LibILP" and e.key.name == "highs" then
+                        desc[d] = "H"
+                    elseif e.k == "Index" and e.dot and e.obj.k == "Name" and e.obj.decl and desc[e.obj.decl] == "H" then
+                        desc[d] = "H." .. e.key.name
+                    elseif e.k == "Index" and e.dot and e.obj.k == "Name" and not e.obj.decl and STD_LIBS[e.obj.name] then
+                        desc[d] = "G." .. e.obj.name .. "." .. e.key.name
+                    elseif e.k == "Name" and not e.decl and STD_GLOBALS[e.name] then
+                        desc[d] = "G." .. e.name
+                    elseif e.k == "Index" and e.dot and e.obj.k == "Name" and e.obj.decl and type(desc[e.obj.decl]) == "string" then
+                        -- a field of such a value, read at load (H.HighsCDouble.pairAdd):
+                        -- not fixed as far as the build knows, a name for guarded calls only
+                        desc[d] = desc[e.obj.decl] .. "." .. e.key.name
+                    elseif e.k == "Name" and e.decl and desc[e.decl] then
+                        desc[d] = desc[e.decl]
+                    elseif e.k == "Number" or e.k == "String" or e.k == "True" or e.k == "False"
+                        or (e.k == "Unop" and e.op == "-" and e.a.k == "Number") then
+                        -- a constant: the literal itself wherever it is read
+                        desc[d] = { literal = e }
+                    end
+                end
+            end
+        end
+    end
+    return desc
+end
+
+local function countStats(block)
+    local n = 0
+    local function w(b)
+        for _, s in ipairs(b) do
+            n = n + 1
+            if s.body then w(s.body) end
+            if s.blocks then for _, x in ipairs(s.blocks) do w(x) end end
+            if s.elseBlock then w(s.elseBlock) end
+        end
+    end
+    w(block)
+    return n
+end
+
+local function endsInReturnP2(b)
+    local last = b[#b]
+    if not last then return false end
+    if last.k == "Return" then return true end
+    if last.k == "If" and last.elseBlock then
+        for _, x in ipairs(last.blocks) do if not endsInReturnP2(x) then return false end end
+        return endsInReturnP2(last.elseBlock)
+    end
+    return false
+end
+
+-- every return the last statement of its block (see the header), or nil
+local function hasReturn(node)
+    local found = false
+    local function w(n)
+        if found or type(n) ~= "table" or isDecl(n) then return end
+        if n.k == "Return" then found = true; return end
+        if n.k == "Function" then return end
+        for key, v in pairs(n) do if key ~= "fs" then w(v) end end
+    end
+    w(node)
+    return found
+end
+local function normReturns(block)
+    local out = {}
+    for i, s in ipairs(block) do
+        if s.k == "Return" then
+            out[#out + 1] = s
+            return out
+        elseif s.k == "If" and hasReturn(s) then
+            local rest = {}
+            for j = i + 1, #block do rest[#rest + 1] = block[j] end
+            local n = {}
+            for key, v in pairs(s) do n[key] = v end
+            n.blocks = {}
+            for j, b in ipairs(s.blocks) do
+                local nb = {}
+                for _, x in ipairs(b) do nb[#nb + 1] = x end
+                if not endsInReturnP2(b) then for _, x in ipairs(rest) do nb[#nb + 1] = x end end
+                nb = normReturns(nb)
+                if not nb then return nil end
+                n.blocks[j] = nb
+            end
+            local eb = {}
+            for _, x in ipairs(s.elseBlock or {}) do eb[#eb + 1] = x end
+            if not (s.elseBlock and endsInReturnP2(s.elseBlock)) then for _, x in ipairs(rest) do eb[#eb + 1] = x end end
+            eb = normReturns(eb)
+            if not eb then return nil end
+            if #eb > 0 then
+                n.elseBlock = eb
+                n.elseLine = n.elseLine or n.endLine or n.l
+            else
+                n.elseBlock = nil
+            end
+            out[#out + 1] = n
+            return out
+        elseif hasReturn(s) then
+            return nil
+        else
+            out[#out + 1] = s
+        end
+    end
+    return out
+end
+
+-- the analysis of a function as an inlining candidate: nil, or { body (with
+-- returns normalised), params, bodyDecls, free = { {name, decl} },
+-- assignsFree }
+local function analyseFn(fn)
+    if fn.vararg then return nil end
+    local ok = true
+    local bodyDecls = {}
+    for _, p in ipairs(fn.params) do bodyDecls[p] = true end
+    local free, freeSeen, assignsFree = {}, {}, {}
+    local function scan(node)
+        if not ok or type(node) ~= "table" or isDecl(node) then return end
+        local k = node.k
+        if k == nil then
+            for key, v in pairs(node) do if key ~= "fs" then scan(v) end end
+            return
+        end
+        if k == "Function" or k == "Vararg" or k == "Raw" or k == "RawStat" or k == "LocalFunction" or k == "FunctionStat" then ok = false; return end
+        if k == "Local" then for _, d in ipairs(node.names) do bodyDecls[d] = true end end
+        if k == "NumFor" then bodyDecls[node.var] = true end
+        if k == "GenFor" then for _, d in ipairs(node.vars) do bodyDecls[d] = true end end
+        if k == "Assign" then
+            for _, t in ipairs(node.targets) do
+                if t.k == "Name" and not (t.decl and bodyDecls[t.decl]) then assignsFree[t.decl or t.name] = true end
+            end
+        end
+        if (k == "Index" and node.dot and node.key.name == "notPorted") or (k == "Method" and node.name == "notPorted") then ok = false; return end
+        if k == "Name" then
+            if not (node.decl and bodyDecls[node.decl]) then
+                local key = node.decl or node.name
+                if not freeSeen[key] then freeSeen[key] = true; free[#free + 1] = { name = node.name, decl = node.decl } end
+                if not node.decl and FORBIDDEN_FREE[node.name] then ok = false end
+            end
+            return
+        end
+        for key, v in pairs(node) do if key ~= "fs" then scan(v) end end
+    end
+    -- decls first (a local used before its declaration in a nested block is
+    -- still a body decl: the walk below sees declarations in order)
+    for _, st in ipairs(fn.body) do scan(st) end
+    if not ok then return nil end
+    local body = normReturns(fn.body)
+    if not body then return nil end
+    if countStats(body) > XI_MAX then return nil end
+    -- one value on every path: every path ends in a return of one expression
+    -- that is not a call or `...`
+    local oneValue = endsInReturnP2(body)
+    local function rets(n)
+        if not oneValue or type(n) ~= "table" or isDecl(n) then return end
+        if n.k == "Return" then
+            local e = n.exprs[1]
+            if #n.exprs ~= 1 or e.k == "Call" or e.k == "Method" or e.k == "Vararg" then oneValue = false end
+            return
+        end
+        for key, v in pairs(n) do if key ~= "fs" then rets(v) end end
+    end
+    rets(body)
+    -- a copy (same declarations): the function's own body may change later,
+    -- when sites in it are inlined
+    body = copyTree(body, 0, {})
+    return { body = body, params = fn.params, bodyDecls = bodyDecls, free = free, assignsFree = assignsFree, oneValue = oneValue }
+end
+
+-- the candidates of one file: methods defined once in the main chunk, and
+-- local functions never assigned
+local function fileCandidates(ast, path)
+    local fieldSets = {}
+    for _, s in ipairs(ast.body) do
+        if s.k == "FunctionStat" and s.target.k == "Index" then
+            local m = s.target.key.name
+            fieldSets[m] = (fieldSets[m] or 0) + 1
+        end
+    end
+    -- names assigned as fields anywhere in the file (A.m = ... after the definition)
+    local desc = aliasDescriptors(ast)
+    local methods, locals = {}, {}
+    for idx, s in ipairs(ast.body) do
+        if s.k == "FunctionStat" and s.target.k == "Index" and s.target.dot ~= false and s.target.obj.k == "Name"
+            and s.target.obj.decl and s.target.obj.decl.fs == ast.fs and fieldSets[s.target.key.name] == 1 then
+            local c = analyseFn(s.func)
+            if c then
+                c.kind = "method"
+                c.name = s.target.key.name
+                c.stat = s
+                c.index = idx
+                c.fn = s.func
+                c.path = path
+                c.line = s.l
+                -- usable from another file: every free name a global or an alias
+                local xok = true
+                for _, fr in ipairs(c.free) do
+                    if fr.decl then
+                        if not desc[fr.decl] then xok = false end
+                    elseif not (STD_GLOBALS[fr.name] or STD_LIBS[fr.name]) then
+                        xok = false
+                    end
+                end
+                if next(c.assignsFree) then xok = false end
+                c.cross = xok
+                c.desc = desc
+                methods[#methods + 1] = c
+            end
+        end
+    end
+    return methods, desc
+end
+
+-- P2.prepare: the candidates of every file (texts as the passes2 stages get
+-- them), registry keys for those usable from other files
+function P2.prepare(list)
+    local ctx = P2.ctx
+    if not (ctx and ctx.on and ctx.on.xinline) then return end
+    XI = { byName = {}, byPath = {}, N = 0, order = {} }
+    for fi, item in ipairs(list) do
+        local ast = ctx.parse(ctx.lex(item.text, item.path), item.path)
+        local methods = fileCandidates(ast, item.path)
+        XI.byPath[item.path] = { index = fi, methods = methods }
+        XI.order[item.path] = fi
+        for _, c in ipairs(methods) do
+            c.fileIndex = fi
+            if c.cross then
+                XI.N = XI.N + 1
+                c.key = XI.N
+            end
+            XI.byName[c.name] = XI.byName[c.name] or {}
+            table.insert(XI.byName[c.name], c)
+        end
+    end
+    XI.cmath = ctx.on.cmath
+    -- the registry's name: one per build (two builds loaded together keep apart)
+    local h = 0
+    for _, item in ipairs(list) do
+        for i = 1, #item.text, 97 do h = (h * 31 + item.text:byte(i)) % 2147483647 end
+    end
+    XI.regName = "__xir" .. h
+end
+
+local function xinlineFile(ast, path, ctx, report)
+    local taken = ctx.taken
+    local function fresh(base)
+        local i = 0
+        local n
+        repeat i = i + 1; n = "_" .. base .. i until not taken[n]
+        taken[n] = true
+        return n
+    end
+    local declId = -2000000
+    local function newDecl(name, line)
+        declId = declId - 1
+        return { name = name, id = declId, line = line, writes = 0, reads = 0 }
+    end
+    local function nameNode(d, line) return { k = "Name", name = d.name, decl = d, l = line } end
+    local function str(s, l) return { k = "String", raw = '"' .. s .. '"', name = s, l = l } end
+    local fileFacts = XI.byPath[path]
+    if not fileFacts then return 0 end
+    local fileIndex = fileFacts.index
+
+    -- this file's candidates, from this AST (the same text as prepared)
+    local myMethods, desc = fileCandidates(ast, path)
+    local myByName = {}
+    for _, c in ipairs(myMethods) do myByName[c.name] = c end
+    -- keys of the registry: by name and line of definition (the prepared copy)
+    for _, c in ipairs(myMethods) do
+        for _, pc in ipairs(XI.byName[c.name] or {}) do
+            if pc.path == path and pc.line == c.line then c.key = pc.key end
+        end
+    end
+    -- local functions never assigned
+    local localCands = {}
+    local function localCand(fn, decl)
+        if decl.writes ~= 0 or decl.upWrites then return end
+        local c = analyseFn(fn)
+        if c then
+            c.kind = "local"
+            c.fn = fn
+            c.decl = decl
+            c.path = path
+            c.sites = 0
+            localCands[decl] = c
+        end
+    end
+    ctx.walk(ast, function(node)
+        if node.k == "LocalFunction" then
+            localCand(node.func, node.decl)
+        elseif node.k == "Local" and #node.names == #node.exprs then
+            -- `local f = function(...) ... end`, f never assigned: the same
+            for j, d in ipairs(node.names) do
+                if node.exprs[j].k == "Function" then localCand(node.exprs[j], d) end
+            end
+        end
+    end)
+
+    -- this file's aliases by descriptor (the first declared)
+    local aliasOf = {}
+    for _, s in ipairs(ast.body) do
+        if s.k == "Local" then
+            for _, d in ipairs(s.names) do
+                local ds = desc[d]
+                if type(ds) == "string" and not aliasOf[ds] then aliasOf[ds] = d end
+            end
+        end
+    end
+    -- locals added to the main chunk (aliases, captures, the registry): within 190
+    local mainAdded = 2
+    local function mainRoom() return ast.fs.maxActive + mainAdded < 190 end
+    local xCaptures, xCaptureList = {}, {} -- other files' candidates read from the registry at load
+    local newAliases = {} -- descriptor -> decl (added at the top)
+    local newAliasList = {}
+    local regDecl -- the registry local, if used
+    local captures = {} -- same-file candidate -> capture decl
+    local count = 0
+
+    local scope = {}
+    local function resolve(name)
+        for i = #scope, 1, -1 do
+            local a = scope[i]
+            for j = #a, 1, -1 do if a[j].name == name then return a[j] end end
+        end
+        return nil
+    end
+    local function fixedH(name, fi)
+        return ctx.fixedName and ctx.fixedName(name, fi)
+    end
+    -- the free names of candidate c at this site: a map decl/name -> decl to
+    -- use at the site (or false for "as is"), or nil if not possible
+    local function freeMap(c)
+        local map = {}
+        local same = c.path == path
+        for _, fr in ipairs(c.free) do
+            if same then
+                if resolve(fr.name) ~= fr.decl then return nil end
+            elseif fr.decl and type(c.desc[fr.decl]) == "table" then
+                map[fr.decl] = c.desc[fr.decl]
+            elseif fr.decl then
+                local ds = c.desc[fr.decl]
+                if not ds then return nil end
+                if ds:sub(1, 2) == "H." then
+                    local x = ds:sub(3)
+                    if not (fixedH(x, c.fileIndex) and fixedH(x, fileIndex)) then return nil end
+                end
+                local d = aliasOf[ds] or newAliases[ds]
+                if not d then
+                    -- (an H.x checked fixed above: read at this file's load, it is
+                    -- already the value it keeps)
+                    if (ds:sub(1, 2) == "G." or ds:sub(1, 2) == "H.") and mainRoom() then
+                        mainAdded = mainAdded + 1
+                        d = newDecl(fresh("xa"), 1)
+                        newAliases[ds] = d
+                        newAliasList[#newAliasList + 1] = { ds = ds, decl = d }
+                    else
+                        return nil
+                    end
+                end
+                -- the alias must be what the name means at the site
+                if resolve(d.name) ~= d and not newAliases[ds] then return nil end
+                map[fr.decl] = d
+            else
+                if resolve(fr.name) ~= nil then return nil end
+            end
+        end
+        return map
+    end
+
+    -- (cmath) math.abs, math.floor, math.ceil called through the global math
+    -- (not shadowed) or a file-level local never assigned that holds one
+    local CMATH = { abs = true, floor = true, ceil = true }
+    local cmathCache = {}
+    local function cmathOf(f)
+        local fname
+        if f.k == "Name" and f.decl and type(desc[f.decl]) == "string" and desc[f.decl]:match("^G%.math%.(%a+)$") then
+            fname = desc[f.decl]:match("^G%.math%.(%a+)$")
+        elseif f.k == "Index" and f.dot and f.obj.k == "Name" and not f.obj.decl and f.obj.name == "math" and resolve("math") == nil then
+            fname = f.key.name
+        end
+        if not (fname and CMATH[fname]) then return nil end
+        local key = fname .. ":" .. (f.k == "Name" and tostring(f.decl.id) or "math")
+        if not cmathCache[key] then
+            cmathCache[key] = { kind = "cmath", oneValue = true, name = fname, fname = fname, callee = f, path = path, free = {}, bodyDecls = {}, params = {},
+                assignsFree = {}, fn = {}, sites = 0 }
+        end
+        return cmathCache[key]
+    end
+
+    local candsOf0
+    -- the candidates for a call node (with a profile: the hot ones, hottest first)
+    local function candsOf(e)
+        local list, form = candsOf0(e)
+        if not list or not XI_PROFILE or list[1].kind == "cmath" then return list, form end
+        local hot = {}
+        for _, c in ipairs(list) do
+            local n = XI_PROFILE[c.path .. ":" .. tostring(c.fn.l)] or 0
+            if n >= XI_HOT then hot[#hot + 1] = { c = c, n = n } end
+        end
+        if #hot == 0 then return nil end
+        table.sort(hot, function(a, b) return a.n > b.n end)
+        local out = {}
+        for i, h in ipairs(hot) do if i <= XI_CHAIN then out[i] = h.c end end
+        return out, form
+    end
+    candsOf0 = function(e)
+        if e.k == "Method" and e.form == "paren" then
+            local list = {}
+            local mine = myByName[e.name]
+            if mine then list[#list + 1] = mine end
+            for _, c in ipairs(XI.byName[e.name] or {}) do
+                if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
+            end
+            if #list > 0 then return list, "method" end
+        elseif e.k == "Call" and e.form == "paren" and e.f.k == "Index" and e.f.dot and e.f.obj.k == "Name" and e.f.obj.decl then
+            local list = {}
+            local mine = myByName[e.f.key.name]
+            if mine then list[#list + 1] = mine end
+            for _, c in ipairs(XI.byName[e.f.key.name] or {}) do
+                if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
+            end
+            if #list > 0 then return list, "call" end
+        elseif e.k == "Call" and e.form == "paren" and e.f.k == "Name" and e.f.decl and localCands[e.f.decl] then
+            return { localCands[e.f.decl] }, "local"
+        elseif XI.cmath and e.k == "Call" and e.form == "paren" and #e.args >= 1 and cmathOf(e.f) then
+            return { cmathOf(e.f) }, "local"
+        elseif e.k == "Call" and e.form == "paren" and e.f.k == "Name" and e.f.decl and type(desc[e.f.decl]) == "string"
+            and desc[e.f.decl]:sub(1, 2) == "H." and ctx.hDefAt then
+            -- a file-level local holding H.x, fixed when the library has loaded
+            -- (the facts of `localise`): the function defined at H.x's
+            -- definition, nothing else; no guard is needed
+            local x = desc[e.f.decl]:sub(3)
+            if fixedH(x, fileIndex) then
+                local dpath, dline = ctx.hDefAt(x)
+                for _, c in ipairs(XI.byName[x] or {}) do
+                    if dpath and c.path == dpath and (c.fn.l == dline or c.line == dline)
+                        and (c.cross or c.path == path) then
+                        if c.path == path then c = myByName[x] or c end
+                        return { c }, "local"
+                    end
+                end
+            end
+        end
+        -- a file-level local holding a field read at load (`local pairAdd =
+        -- HighsCDouble.pairAdd`): the methods of that name, under a guard on the
+        -- local's value
+        if e.k == "Call" and e.form == "paren" and e.f.k == "Name" and e.f.decl and type(desc[e.f.decl]) == "string" then
+            local m = desc[e.f.decl]:match("%.([%a_][%w_]*)$")
+            if m and not desc[e.f.decl]:match("^G%.") then
+                local list = {}
+                local mine = myByName[m]
+                if mine then list[#list + 1] = mine end
+                for _, c in ipairs(XI.byName[m] or {}) do
+                    if c.path ~= path and c.cross and (XI_PROFILE or #list < XI_CHAIN) then list[#list + 1] = c end
+                end
+                if #list > 0 then return list, "call" end
+            end
+        end
+        return nil
+    end
+
+    -- the site of a statement (ginline's siteOf, with candsOf)
+    local function siteOf(s, curFn)
+        local prefix = {}
+        local found
+        local function front(pieces)
+            for j = #pieces, 1, -1 do table.insert(prefix, 1, pieces[j]) end
+        end
+        local search
+        local function seq(parent, list, lastMulti)
+            for i, e in ipairs(list) do
+                if search(e, lastMulti and i == #list) then
+                    local pieces = {}
+                    for j = 1, i - 1 do pieces[j] = { node = list[j], parent = list, key = j } end
+                    front(pieces)
+                    return true
+                end
+            end
+            return false
+        end
+        local function usable(list)
+            local out = {}
+            for _, c in ipairs(list) do if c.fn ~= curFn then out[#out + 1] = c end end
+            return out
+        end
+        search = function(e, multi)
+            local k = e.k
+            local list, form = candsOf(e)
+            -- where all values are kept, only a callee that gives exactly one
+            -- value on every path, and no guard (the call in a guard's else
+            -- branch could give any number)
+            if list and multi and form == "local" then
+                local one = {}
+                for _, c in ipairs(list) do if c.oneValue then one[#one + 1] = c end end
+                if #one == #list then multi = false end
+            end
+            if list and not multi then
+                -- the receiver of a method call is evaluated first: no site in
+                -- it is taken (it is hoisted as it is)
+                list = usable(list)
+                if #list > 0 then
+                    found = { node = e, cands = list, form = form }
+                    return true
+                end
+            end
+            if k == "Binop" then
+                if search(e.a, false) then return true end
+                if e.op == "and" or e.op == "or" then return false end
+                if search(e.b, false) then front({ { node = e.a, parent = e, key = "a" } }); return true end
+                return false
+            elseif k == "Unop" or k == "Paren" then return search(e.a, false)
+            elseif k == "Index" then
+                if search(e.obj, false) then return true end
+                if e.dot then return false end
+                if search(e.key, false) then front({ { node = e.obj, parent = e, key = "obj" } }); return true end
+                return false
+            elseif k == "Call" then
+                if search(e.f, false) then return true end
+                if seq(e, e.args, true) then front({ { node = e.f, parent = e, key = "f" } }); return true end
+                return false
+            elseif k == "Method" then
+                return search(e.obj, false)
+            end
+            return false
+        end
+        local k = s.k
+        -- `local a, b = f(...)`, `a, b = f(...)` (locals): all the values, to as many results
+        local function multiSite(targets)
+            if #s.exprs ~= 1 or #targets < 2 then return false end
+            local list, form = candsOf(s.exprs[1])
+            if list then list = usable(list) end
+            if list and #list > 0 then
+                found = { node = s.exprs[1], cands = list, form = form, multiN = #targets }
+                return true
+            end
+            return false
+        end
+        if k == "Local" and multiSite(s.names) then
+        elseif k == "Assign" and (function()
+                -- targets: locals, or fields of locals with a literal or local key
+                -- (nothing to evaluate before the values; the block walk below
+                -- checks that the inlined code cannot assign those locals)
+                for _, t in ipairs(s.targets) do
+                    if not ((t.k == "Name" and t.decl) or (t.k == "Index" and t.obj.k == "Name" and t.obj.decl
+                        and (t.dot or t.key.k == "Number" or t.key.k == "String" or (t.key.k == "Name" and t.key.decl)))) then
+                        return false
+                    end
+                end
+                return true
+            end)() and multiSite(s.targets) then
+        elseif k == "Local" then
+            if #s.names >= #s.exprs then seq(s, s.exprs, #s.names > #s.exprs) end
+        elseif k == "Assign" then
+            local t = s.targets[1]
+            if #s.targets == 1 and #s.exprs == 1 and ((t.k == "Name" and t.decl)
+                or (t.k == "Index" and t.obj.k == "Name" and t.obj.decl
+                    and (t.dot or t.key.k == "Number" or t.key.k == "String" or (t.key.k == "Name" and t.key.decl)))) then
+                seq(s, s.exprs, false)
+            end
+        elseif k == "CallStat" then
+            local list, form = candsOf(s.call)
+            if list then list = usable(list) end
+            if list and #list > 0 then
+                found = { node = s.call, cands = list, form = form, statement = true }
+            else
+                search(s.call, false)
+            end
+        elseif k == "If" then
+            search(s.conds[1], false)
+        elseif k == "Return" then
+            -- `return f(...)`: the body's own returns are the statement's
+            -- (all their values), the call in a guard's else branch is returned
+            local list, form
+            if #s.exprs == 1 then list, form = candsOf(s.exprs[1]) end
+            if list then list = usable(list) end
+            if list and #list > 0 and list[1].kind ~= "cmath" then
+                found = { node = s.exprs[1], cands = list, form = form, tailReturn = true }
+            elseif #s.exprs >= 1 then
+                seq(s, s.exprs, true)
+            end
+        end
+        if not found then return nil end
+        return found, prefix
+    end
+
+    local function needsHoist(e, assignsFree)
+        local k = e.k
+        if k == "Number" or k == "String" or k == "Nil" or k == "True" or k == "False" or k == "Function" then return false end
+        if k == "Name" and e.decl then
+            return e.decl.upWrites or assignsFree[e.decl] or false
+        end
+        return true
+    end
+
+    -- limits: upvalues added per function, locals added per function
+    local parentFn = {}
+    ctx.walk(ast, function(n, p, fld, depth, fn) if n.k == "Function" and n ~= ast then parentFn[n] = fn end end)
+    local addedUp, addedUpDecl, addedLocals = {}, {}, {}
+    local function upvalueCost(siteFn, decls)
+        -- the functions from the site out to the main chunk that would gain each decl
+        local gains = {}
+        if not siteFn.fs then error("xinline: a function without its scope at " .. path .. ":" .. tostring(siteFn.l)) end
+        for _, d in ipairs(decls) do
+            local g = siteFn
+            while g and g ~= ast and g.fs ~= d.fs do
+                if not g.fs.upvals[d] and not (addedUpDecl[g] and addedUpDecl[g][d]) then
+                    gains[g] = gains[g] or {}
+                    gains[g][d] = true
+                end
+                g = parentFn[g]
+            end
+        end
+        for g, ds in pairs(gains) do
+            local n = 0
+            for _ in pairs(ds) do n = n + 1 end
+            if g.fs.nupvals + (addedUp[g] or 0) + n > 58 then return nil end
+        end
+        return gains
+    end
+    local function commitUp(gains)
+        for g, ds in pairs(gains) do
+            addedUpDecl[g] = addedUpDecl[g] or {}
+            for d in pairs(ds) do
+                addedUpDecl[g][d] = true
+                addedUp[g] = (addedUp[g] or 0) + 1
+            end
+        end
+    end
+    local function bodyLocals(c)
+        local n = 0
+        for _ in pairs(c.bodyDecls) do n = n + 1 end
+        return n
+    end
+
+    local function expand(list, i, s, site, prefix, curFn)
+        local l = s.l
+        -- (cmath: only where the value is used)
+        if site.cands[1].kind == "cmath" and site.statement then return nil end
+        -- a last argument that gives several values cannot go to a local
+        if site.form ~= "local" then
+            local last = site.node.args[#site.node.args]
+            if last and (last.k == "Call" or last.k == "Method" or last.k == "Vararg") then return nil end
+        end
+        -- the decls the inserted code reads from outside: captures, registry, aliases
+        local maps, outer = {}, {}
+        local chain = {}
+        for _, c in ipairs(site.cands) do
+            local map = freeMap(c)
+            if map then
+                chain[#chain + 1] = c
+                maps[c] = map
+            end
+        end
+        if #chain == 0 then return nil end
+        -- the guard's comparands
+        local comparands = {}
+        for _, c in ipairs(chain) do
+            if c.kind == "method" then
+                if c.path == path then
+                    if not captures[c] then
+                        if not mainRoom() then return nil end
+                        mainAdded = mainAdded + 1
+                        local d = newDecl("_p2c_" .. c.name, 1)
+                        while taken[d.name] do d.name = "_" .. d.name end
+                        taken[d.name] = true
+                        captures[c] = d
+                    end
+                    comparands[c] = function() return nameNode(captures[c], l) end
+                    outer[#outer + 1] = captures[c]
+                elseif c.fileIndex < fileIndex and (xCaptures[c] or mainRoom()) then
+                    -- defined in a file that loads before this one: its registry
+                    -- entry is already the function when this file loads, and is
+                    -- read once, into a file-level local
+                    regDecl = regDecl or newDecl(fresh("xir"), 1)
+                    if not xCaptures[c] then
+                        mainAdded = mainAdded + 1
+                        xCaptures[c] = newDecl(fresh("xc"), 1)
+                        xCaptureList[#xCaptureList + 1] = c
+                    end
+                    comparands[c] = function() return nameNode(xCaptures[c], l) end
+                    outer[#outer + 1] = xCaptures[c]
+                else
+                    regDecl = regDecl or newDecl(fresh("xir"), 1)
+                    comparands[c] = function()
+                        return { k = "Index", obj = nameNode(regDecl, l), key = { k = "Number", raw = tostring(c.key), l = l }, dot = false, l = l, keyLine = l }
+                    end
+                    outer[#outer + 1] = regDecl
+                end
+            end
+            for _, d in pairs(maps[c]) do if not d.literal then outer[#outer + 1] = d end end
+            if c.path == path then
+                for _, fr in ipairs(c.free) do if fr.decl then outer[#outer + 1] = fr.decl end end
+            end
+        end
+        local dbg = os.getenv("XI_DEBUG")
+        dbg = dbg and site.cands[1].name == dbg
+        local gains = upvalueCost(curFn, outer)
+        if not gains then if dbg then print("xinline debug: upvalues at " .. path .. ":" .. l) end return nil end
+        -- locals: hoisted operands, _r, _m and the largest body with its params
+        local extra = 0
+        for _, c in ipairs(chain) do extra = math.max(extra, bodyLocals(c) + #c.params) end
+        local persistent = #prefix + 2 + (site.multiN or 1)
+        if curFn.fs.maxActive + (addedLocals[curFn] or 0) + persistent + extra + 4 > 180 then
+            if dbg then print("xinline debug: locals at " .. path .. ":" .. l) end
+            return nil
+        end
+        if dbg then print("xinline debug: inlined at " .. path .. ":" .. l) end
+        addedLocals[curFn] = (addedLocals[curFn] or 0) + persistent
+        commitUp(gains)
+
+        local assignsFree = {}
+        for _, c in ipairs(chain) do for k in pairs(c.assignsFree) do assignsFree[k] = true end end
+        local out = {}
+        for _, p in ipairs(prefix) do
+            if needsHoist(p.node, assignsFree) then
+                local d = newDecl(fresh("t"), l)
+                out[#out + 1] = { k = "Local", names = { d }, exprs = { p.node }, l = l, eqLine = l }
+                p.parent[p.key] = nameNode(d, l)
+            end
+        end
+        local call = site.node
+        -- a method's receiver: a local (or upvalue never assigned in the
+        -- arguments' reach) or hoisted
+        local recv
+        if site.form == "method" then
+            local o = call.obj
+            if o.k == "Name" and o.decl and not needsHoist(o, assignsFree) then
+                recv = o.decl
+            else
+                recv = newDecl(fresh("o"), l)
+                out[#out + 1] = { k = "Local", names = { recv }, exprs = { o }, l = l, eqLine = l }
+            end
+        end
+        -- the results: one, or as many as the statement takes (multiN)
+        local rDecls
+        if not site.statement and not site.tailReturn then
+            rDecls = {}
+            for j = 1, site.multiN or 1 do rDecls[j] = newDecl(fresh("r"), l) end
+            out[#out + 1] = { k = "Local", names = rDecls, exprs = {}, l = l }
+        end
+        local function rNames()
+            local t = {}
+            for j, d in ipairs(rDecls) do t[j] = nameNode(d, l) end
+            return t
+        end
+        local mDecl
+        local lookup
+        if site.form == "method" then
+            mDecl = newDecl(fresh("m"), l)
+            lookup = { k = "Index", obj = nameNode(recv, l), key = str(call.name, l), dot = true, l = l, keyLine = l }
+        elseif site.form == "call" then
+            mDecl = newDecl(fresh("m"), l)
+            lookup = copyTree(call.f, l, {})
+        end
+        -- the arguments: used as they are where each is a literal or a local
+        -- nothing can assign; otherwise evaluated once into locals right after
+        -- the lookup, where the call evaluates them (with a guard, the body
+        -- and the call each need them)
+        local argDecls
+        if site.form ~= "local" then
+            local simple = true
+            for _, x in ipairs(call.args) do if x.k == "Function" or needsHoist(x, assignsFree) then simple = false end end
+            if not simple then
+                argDecls = {}
+                for j = 1, #call.args do argDecls[j] = newDecl(fresh("a"), l) end
+            end
+        end
+        local function argList()
+            local a = {}
+            if site.form == "method" then a[1] = nameNode(recv, l) end
+            for j, x in ipairs(call.args) do
+                if argDecls then a[#a + 1] = nameNode(argDecls[j], l)
+                elseif site.form == "local" then a[#a + 1] = x -- (used once: the call is gone)
+                else a[#a + 1] = copyTree(x, l, {}) end
+            end
+            return a
+        end
+        local function inlined(c)
+            if c.kind == "cmath" then
+                -- the argument once into a local, the function written out on it
+                -- (see CMATH_TEXT), the C function itself where that gives NaN
+                local xDecl = newDecl(fresh("x"), l)
+                local names = { xDecl }
+                for j = 2, #call.args do names[j] = newDecl(fresh("x"), l) end
+                local stats = { { k = "Local", names = names, exprs = argList(), l = l, eqLine = l } }
+                local snippet = ctx.parse(ctx.lex(CMATH_TEXT[c.fname], "(cmath)"), "(cmath)")
+                local locals = {}
+                local function sub(n)
+                    if type(n) ~= "table" then return n end
+                    if isDecl(n) then
+                        locals[n] = locals[n] or newDecl(fresh("x"), l)
+                        return locals[n]
+                    end
+                    if n.k == "Name" and not n.decl then
+                        if n.name == "XX" then return nameNode(xDecl, l) end
+                        if n.name == "RR" then return nameNode(rDecls[1], l) end
+                        if n.name == "FF" then return copyTree(c.callee, l, {}) end
+                    end
+                    local out = {}
+                    for key, v in pairs(n) do
+                        if key == "fs" then
+                        elseif LINE_FIELDS[key] and type(v) == "number" then out[key] = l
+                        elseif (key == "lines" or key == "elseifLines") and type(v) == "table" then
+                            local t = {}
+                            for j in pairs(v) do t[j] = l end
+                            out[key] = t
+                        else out[key] = sub(v) end
+                    end
+                    if out.k == "Name" and n.decl then out.name = locals[n.decl].name; out.decl = locals[n.decl] end
+                    return out
+                end
+                for _, st in ipairs(snippet.body) do stats[#stats + 1] = sub(st) end
+                return stats
+            end
+            local map = {}
+            for d in pairs(c.bodyDecls) do map[d] = newDecl(fresh("i"), l) end
+            for from, to in pairs(maps[c]) do map[from] = to end
+            local pNames = {}
+            for _, p in ipairs(c.params) do pNames[#pNames + 1] = map[p] end
+            local pExprs = argList()
+            local inl = {}
+            if #pNames > 0 then
+                inl[1] = { k = "Local", names = pNames, exprs = pExprs, l = l, eqLine = l }
+            elseif #pExprs > 0 then
+                inl[1] = { k = "Local", names = { newDecl(fresh("i"), l) }, exprs = pExprs, l = l, eqLine = l }
+            end
+            local body = copyTree(c.body, l, map)
+            if site.tailReturn then
+                -- the returns are the statement's own; falling off the end
+                -- returns nothing, as the call would
+                if not endsInReturnP2(body) then body[#body + 1] = { k = "Return", exprs = {}, l = l } end
+                for _, st in ipairs(body) do inl[#inl + 1] = st end
+                return inl
+            end
+            local function convert(block)
+                local last = block[#block]
+                if not last then return end
+                if last.k == "Return" then
+                    -- every value is computed, as many as wanted are kept
+                    -- (missing ones nil), as the call's results would be
+                    if #last.exprs == 0 then
+                        block[#block] = nil
+                    elseif rDecls then
+                        block[#block] = { k = "Assign", targets = rNames(), exprs = last.exprs, l = l, eqLine = l }
+                    else
+                        block[#block] = { k = "Local", names = { newDecl(fresh("i"), l) }, exprs = last.exprs, l = l, eqLine = l }
+                    end
+                elseif last.k == "If" then
+                    for _, b in ipairs(last.blocks) do convert(b) end
+                    if last.elseBlock then convert(last.elseBlock) end
+                end
+            end
+            convert(body)
+            for _, st in ipairs(body) do inl[#inl + 1] = st end
+            return inl
+        end
+        if site.form == "local" then
+            -- no guard: the local function is the one called
+            out[#out + 1] = { k = "Do", body = inlined(chain[1]), l = l, endLine = l }
+            chain[1].sites = (chain[1].sites or 0) + 1
+        else
+            local conds, blocks = {}, {}
+            for _, c in ipairs(chain) do
+                conds[#conds + 1] = { k = "Binop", op = "==", a = nameNode(mDecl, l), b = comparands[c](), l = l, opLine = l }
+                blocks[#blocks + 1] = inlined(c)
+                c.sites = (c.sites or 0) + 1
+            end
+            local callNode
+            if site.form == "method" then
+                callNode = { k = "Call", f = nameNode(mDecl, l), args = argList(), form = "paren", l = l, argLine = l, endLine = l }
+            else
+                callNode = { k = "Call", f = nameNode(mDecl, l), args = argList(), form = "paren", l = l, argLine = l, endLine = l }
+            end
+            local elseBlock
+            if site.tailReturn then
+                elseBlock = { { k = "Return", exprs = { callNode }, l = l } }
+            elseif rDecls then
+                elseBlock = { { k = "Assign", targets = rNames(), exprs = { callNode }, l = l, eqLine = l } }
+            else
+                elseBlock = { { k = "CallStat", call = callNode, l = l } }
+            end
+            local lines = {}
+            for j = 1, #conds do lines[j] = l end
+            local ifs = { k = "If", conds = conds, blocks = blocks, elseBlock = elseBlock, l = l, lines = lines, elseifLines = lines, elseLine = l, endLine = l }
+            local doBody = { { k = "Local", names = { mDecl }, exprs = { lookup }, l = l, eqLine = l } }
+            if argDecls and #argDecls > 0 then
+                doBody[#doBody + 1] = { k = "Local", names = argDecls, exprs = call.args, l = l, eqLine = l }
+            end
+            doBody[#doBody + 1] = ifs
+            out[#out + 1] = { k = "Do", body = doBody, l = l, endLine = l }
+        end
+        if site.statement or site.tailReturn then
+            table.remove(list, i)
+        elseif site.multiN then
+            s.exprs = rNames()
+        else
+            local replaced = false
+            local function swap(node)
+                if replaced or type(node) ~= "table" then return end
+                for key, v in pairs(node) do
+                    if v == call then node[key] = nameNode(rDecls[1], l); replaced = true; return end
+                    if type(v) == "table" and key ~= "fs" and not isDecl(v) then swap(v) end
+                    if replaced then return end
+                end
+            end
+            swap(s)
+            if not replaced then error("xinline: lost the call") end
+        end
+        -- the scaffolding is never inlined into again; the statements of the
+        -- inlined bodies may be, down to XI_DEPTH levels
+        local depth = (s.p2Depth or 0) + 1
+        local function markBody(stats)
+            for _, st in ipairs(stats) do
+                st.p2Depth = depth
+                if st.body then markBody(st.body) end
+                if st.blocks then for _, b in ipairs(st.blocks) do markBody(b) end end
+                if st.elseBlock then markBody(st.elseBlock) end
+            end
+        end
+        for _, st in ipairs(out) do
+            st.p2Inlined = true
+            if st.k == "Do" then
+                for _, x in ipairs(st.body) do
+                    if x.k == "If" and mDecl and x.conds[1].a and x.conds[1].a.decl == mDecl then
+                        x.p2Inlined = true
+                        for _, b in ipairs(x.blocks) do markBody(b) end
+                        for _, y in ipairs(x.elseBlock) do y.p2Inlined = true end
+                    elseif chain[1].kind == "cmath" then
+                        -- the written-out function is not inlined into again
+                        -- (its argument's local may be: it is the call's argument)
+                        if x == st.body[1] then markBody({ x }) else
+                            local function all(n)
+                                if type(n) ~= "table" or isDecl(n) then return end
+                                if n.k then n.p2Inlined = true end
+                                for key, v in pairs(n) do if key ~= "fs" then all(v) end end
+                            end
+                            all(x)
+                        end
+                    elseif site.form == "local" then
+                        markBody({ x })
+                    else
+                        x.p2Inlined = true
+                    end
+                end
+            end
+        end
+        for j = #out, 1, -1 do table.insert(list, i, out[j]) end
+        count = count + 1
+        if chain[1].kind == "cmath" then
+            report("cmath: math." .. chain[1].fname .. " written out", 1)
+        else
+            report("xinline: " .. (site.form == "local" and "local function" or "method or field function") .. " calls inlined", 1)
+        end
+        if #chain > 1 then report("xinline: sites with a chain of guards", 1) end
+        return #out
+    end
+
+    local block
+    local function funcWalk(fn)
+        scope[#scope + 1] = {}
+        for _, p in ipairs(fn.params) do scope[#scope][#scope[#scope] + 1] = p end
+        block(fn.body, fn)
+        scope[#scope] = nil
+    end
+    local function exprFns(e, fn)
+        if type(e) ~= "table" then return end
+        if e.k == "Function" then funcWalk(e); return end
+        for key, v in pairs(e) do
+            if type(v) == "table" and key ~= "fs" and not isDecl(v) then exprFns(v, fn) end
+        end
+    end
+    -- does e contain a call that has candidates (not inside a function)?
+    local function hasCand(e)
+        local found = false
+        local function w(n)
+            if found or type(n) ~= "table" or isDecl(n) then return end
+            if n.k == "Function" then return end
+            if (n.k == "Call" or n.k == "Method") and candsOf(n) then found = true; return end
+            for key, v in pairs(n) do if key ~= "fs" then w(v) end end
+        end
+        w(e)
+        return found
+    end
+    -- `if a then A elseif b then B ... end` is `if a then A else if b then B ...
+    -- end end`: split there when b has a site, so that b is the first
+    -- condition of an if of its own (the else and the if on the elseif's line,
+    -- the second end on the end's line)
+    local function splitElseif(s)
+        if s.k ~= "If" or #s.conds < 2 or s.p2Inlined then return end
+        for j = 2, #s.conds do
+            if hasCand(s.conds[j]) then
+                local inner = { k = "If", conds = {}, blocks = {}, lines = {}, elseifLines = {}, elseBlock = s.elseBlock,
+                    elseLine = s.elseLine, endLine = s.endLine, l = s.elseifLines[j], p2Depth = s.p2Depth }
+                for jj = j, #s.conds do
+                    inner.conds[#inner.conds + 1] = s.conds[jj]
+                    inner.blocks[#inner.blocks + 1] = s.blocks[jj]
+                    inner.lines[#inner.lines + 1] = s.lines[jj]
+                    inner.elseifLines[#inner.elseifLines + 1] = s.elseifLines[jj]
+                end
+                for jj = #s.conds, j, -1 do
+                    s.conds[jj] = nil; s.blocks[jj] = nil; s.lines[jj] = nil; s.elseifLines[jj] = nil
+                end
+                s.elseBlock = { inner }
+                s.elseLine = inner.l
+                return
+            end
+        end
+    end
+    block = function(list, fn, extra)
+        scope[#scope + 1] = {}
+        if extra then for _, d in ipairs(extra) do scope[#scope][#scope[#scope] + 1] = d end end
+        local i = 1
+        local guardN = 0
+        while i <= #list do
+            local s = list[i]
+            local done = false
+            if not fn.isMain and not s.p2Inlined and (s.p2Depth or 0) < XI_DEPTH and guardN < 50 then
+                splitElseif(s)
+                -- `while c do B end` is `while true do if not (c) then break end B end`:
+                -- c then has its site in the first condition of an if
+                -- (all on one line: the tokens keep their lines)
+                if s.k == "While" and (s.doLine or s.l) == s.l and select(2, lineSpan(s.cond)) == s.l and hasCand(s.cond) then
+                    local dl = s.doLine or s.l
+                    local test = { k = "If", conds = { { k = "Unop", op = "not", l = s.l, a = { k = "Paren", a = s.cond, l = s.l, endLine = dl } } },
+                        blocks = { { { k = "Break", l = dl } } }, lines = { dl }, elseifLines = {}, endLine = dl, l = s.l, p2Depth = s.p2Depth }
+                    s.cond = { k = "True", l = s.l }
+                    table.insert(s.body, 1, test)
+                end
+            end
+            if not fn.isMain and not s.p2Inlined and (s.p2Depth or 0) < XI_DEPTH and guardN < 50 then
+                local site, prefix = siteOf(s, fn)
+                if site and s.k == "Assign" then
+                    local af = {}
+                    for _, c in ipairs(site.cands) do for k in pairs(c.assignsFree) do af[k] = true end end
+                    local function changes(d) return d and (d.upWrites or af[d]) end
+                    for _, t in ipairs(s.targets) do
+                        if t.k == "Index" and (changes(t.obj.decl) or (not t.dot and t.key.k == "Name" and changes(t.key.decl))) then site = nil end
+                    end
+                end
+                if site then
+                    local n = expand(list, i, s, site, prefix, fn)
+                    if n then
+                        guardN = guardN + 1
+                        for j = i, i + n - 1 do list[j].p2Inlined = true end
+                        done = true
+                    else
+                        -- not here: the statement is walked as it is
+                        s.p2Inlined = true
+                    end
+                end
+            end
+            if not done then
+                s = list[i]
+                local k = s.k
+                if k == "Local" then
+                    for _, e in ipairs(s.exprs) do exprFns(e, fn) end
+                    for _, d in ipairs(s.names) do scope[#scope][#scope[#scope] + 1] = d end
+                elseif k == "LocalFunction" then
+                    scope[#scope][#scope[#scope] + 1] = s.decl
+                    funcWalk(s.func)
+                elseif k == "FunctionStat" then funcWalk(s.func)
+                elseif k == "Do" then block(s.body, fn)
+                elseif k == "While" then exprFns(s.cond, fn); block(s.body, fn)
+                elseif k == "Repeat" then block(s.body, fn); exprFns(s.cond, fn)
+                elseif k == "If" then
+                    for j, cnd in ipairs(s.conds) do exprFns(cnd, fn); block(s.blocks[j], fn) end
+                    if s.elseBlock then block(s.elseBlock, fn) end
+                elseif k == "NumFor" then
+                    exprFns(s.start, fn); exprFns(s.limit, fn); if s.step then exprFns(s.step, fn) end
+                    block(s.body, fn, { s.var })
+                elseif k == "GenFor" then
+                    for _, e in ipairs(s.exprs) do exprFns(e, fn) end
+                    block(s.body, fn, s.vars)
+                else
+                    exprFns(s, fn)
+                end
+                i = i + 1
+            end
+        end
+        scope[#scope] = nil
+    end
+    funcWalk(ast)
+
+    -- registrations of this file's methods usable elsewhere, and the
+    -- captures of the ones inlined here: right after each definition
+    local regs = {}
+    for _, c in ipairs(myMethods) do if c.key then regs[#regs + 1] = c end end
+    local capList = {}
+    for c, d in pairs(captures) do capList[#capList + 1] = { c = c, d = d } end
+    if count == 0 and #regs == 0 then return 0 end
+    if #regs > 0 then regDecl = regDecl or newDecl(fresh("xir"), 1) end
+    local after = {} -- stat -> list of statements to insert after it
+    for _, c in ipairs(regs) do
+        after[c.stat] = after[c.stat] or {}
+        local s = c.stat
+        local l = s.func.endLine or s.l
+        local read = { k = "Index", obj = copyTree(s.target.obj, l, {}), key = str(s.target.key.name, l), dot = true, l = l, keyLine = l }
+        table.insert(after[s], { k = "Assign", targets = { { k = "Index", obj = nameNode(regDecl, l), key = { k = "Number", raw = tostring(c.key), l = l }, dot = false, l = l, keyLine = l } },
+            exprs = { read }, l = l, eqLine = l })
+    end
+    for _, cd in ipairs(capList) do
+        local s = cd.c.stat
+        local l = s.func.endLine or s.l
+        after[s] = after[s] or {}
+        local read = { k = "Index", obj = copyTree(s.target.obj, l, {}), key = str(s.target.key.name, l), dot = true, l = l, keyLine = l }
+        table.insert(after[s], { k = "Assign", targets = { nameNode(cd.d, l) }, exprs = { read }, l = l, eqLine = l })
+    end
+    local newBody = {}
+    for _, s in ipairs(ast.body) do
+        newBody[#newBody + 1] = s
+        if after[s] then for _, x in ipairs(after[s]) do newBody[#newBody + 1] = x end end
+    end
+    -- the top: captures (fresh tables until set), the registry, new aliases
+    local top = {}
+    if #capList > 0 then
+        table.sort(capList, function(a, b) return a.d.name < b.d.name end)
+        local names, exprs = {}, {}
+        for _, cd in ipairs(capList) do names[#names + 1] = cd.d; exprs[#exprs + 1] = { k = "Table", items = {}, l = 1, endLine = 1 } end
+        top[#top + 1] = { k = "Local", names = names, exprs = exprs, l = 1, eqLine = 1 }
+    end
+    if regDecl then
+        -- local __xir = LibILP.highs.NAME
+        -- if not __xir then __xir = {} for i = 1, N do __xir[i] = __xir end LibILP.highs.NAME = __xir end
+        local text = ("local %s = LibILP.highs.%s if not %s then %s = {} for i = 1, %d do %s[i] = %s end LibILP.highs.%s = %s end")
+            :format(regDecl.name, XI.regName, regDecl.name, regDecl.name, XI.N, regDecl.name, regDecl.name, XI.regName, regDecl.name)
+        local snippet = ctx.parse(ctx.lex(text, "(xinline)"), "(xinline)")
+        for _, st in ipairs(snippet.body) do top[#top + 1] = copyTree(st, 1, { [snippet.body[1].names[1]] = regDecl }) end
+        -- local _xc1, _xc2 = __xir[k1], __xir[k2] (other files' functions, registered already)
+        if #xCaptureList > 0 then
+            local names, exprs = {}, {}
+            for _, c in ipairs(xCaptureList) do
+                names[#names + 1] = xCaptures[c]
+                exprs[#exprs + 1] = { k = "Index", obj = nameNode(regDecl, 1), key = { k = "Number", raw = tostring(c.key), l = 1 }, dot = false, l = 1, keyLine = 1 }
+            end
+            top[#top + 1] = { k = "Local", names = names, exprs = exprs, l = 1, eqLine = 1 }
+        end
+    end
+    if #newAliasList > 0 then
+        local names, exprs = {}, {}
+        for _, a in ipairs(newAliasList) do
+            names[#names + 1] = a.decl
+            local parts = {}
+            for w in a.ds:sub(3):gmatch("[^.]+") do parts[#parts + 1] = w end
+            local e
+            if a.ds:sub(1, 2) == "H." then
+                -- LibILP.highs.x
+                e = { k = "Index", obj = { k = "Index", obj = { k = "Name", name = "LibILP", l = 1 }, key = str("highs", 1), dot = true, l = 1, keyLine = 1 },
+                    key = str(parts[1], 1), dot = true, l = 1, keyLine = 1 }
+            else
+                e = { k = "Name", name = parts[1], l = 1 }
+                if parts[2] then e = { k = "Index", obj = e, key = str(parts[2], 1), dot = true, l = 1, keyLine = 1 } end
+            end
+            exprs[#exprs + 1] = e
+        end
+        top[#top + 1] = { k = "Local", names = names, exprs = exprs, l = 1, eqLine = 1 }
+    end
+    for j = #top, 1, -1 do table.insert(newBody, 1, top[j]) end
+    ast.body = newBody
+    if #regs > 0 then report("xinline: methods registered for other files", #regs) end
+    return count + #regs
+end
+
+---------------------------------------------------------------------------
 -- Entry point: the text of one file in, the text out
 ---------------------------------------------------------------------------
 -- ctx: lex, parse, printAst (build.lua's), strip (bool), on (set of pass
@@ -1181,7 +2455,12 @@ function P2.transformText(text, path, ctx)
         for _, p in ipairs(pending) do ctx.bump(path, p[1], p[2]) end
         cur = out
     end
-    if on.ginline then
+    if on.xinline and XI then
+        stage("xinline", function(ast, report)
+            return xinlineFile(ast, path, { taken = taken, walk = ctx.walk, parse = ctx.parse, lex = ctx.lex, fixedName = ctx.fixedName,
+                hDefAt = ctx.hDefAt }, report)
+        end)
+    elseif on.ginline then
         stage("ginline", function(ast, report) return ginlineFile(ast, { taken = taken, walk = ctx.walk }, report) end)
     end
     if on.cse or on.fwd then
@@ -1208,7 +2487,29 @@ function P2.setup(list, ctx)
     if list == true or list == "" then
         for _, p in ipairs(P2.ALL) do on[p] = true end
     else
-        for w in tostring(list):gmatch("[^,]+") do on[w] = true end
+        for w in tostring(list):gmatch("[^,]+") do
+            -- xinline's limits: xmax=N statements, xdepth=N levels, xchain=N guards
+            local key, v = w:match("^(x%a+)=(%d+)$")
+            if key == "xmax" then XI_MAX = tonumber(v)
+            elseif key == "xdepth" then XI_DEPTH = tonumber(v)
+            elseif key == "xchain" then XI_CHAIN = tonumber(v)
+            elseif key == "xhot" then XI_HOT = tonumber(v)
+            elseif w:match("^xprofile=") then
+                -- dumps of tools/gamecost.lua (a+b+c): only functions called at
+                -- least XI_HOT times in them are inlined, the most called first
+                XI_PROFILE = {}
+                for p in w:sub(10):gmatch("[^+]+") do
+                    for line in io.lines(p) do
+                        local src, ln, n = line:match("^L @(%S-):(%d+) (%d+)")
+                        if src then
+                            local rel = src:match("(src/.*)$") or src:match("([^/]+%.lua)$") or src
+                            local k = rel .. ":" .. ln
+                            XI_PROFILE[k] = (XI_PROFILE[k] or 0) + tonumber(n)
+                        end
+                    end
+                end
+            else on[w] = true end
+        end
     end
     local paths = { "LibILP.lua" }
     for _, pat in ipairs({ "src -name '*.lua'", "tests -maxdepth 1 -name '*.lua'", "tests/ported -name '*.lua'", "tests/oracle -name '*.lua'" }) do
@@ -1221,13 +2522,14 @@ function P2.setup(list, ctx)
     if on.audit then
         for _, l in ipairs(now) do print(format("    %q,", l)) end
     end
-    if (on.cse or on.fwd or on.ginline) and not ok then
+    if (on.cse or on.fwd or on.ginline or on.xinline) and not ok then
         print("passes2: the metamethod definitions differ from the audited ones; passes2 is off:")
         for _, l in ipairs(diff) do print("  " .. l) end
-        on.cse, on.fwd, on.ginline = false, false, false
+        on.cse, on.fwd, on.ginline, on.xinline = false, false, false, false
     end
-    if not (on.cse or on.fwd or on.ginline) then return nil end
+    if not (on.cse or on.fwd or on.ginline or on.xinline) then return nil end
     ctx.on = on
+    P2.ctx = ctx
     return function(text, path) return P2.transformText(text, path, ctx) end
 end
 

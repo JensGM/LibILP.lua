@@ -1,0 +1,217 @@
+--- ldo.c	2012-01-18 03:27:10.000000000 +0100
++++ ldo.c	2026-11-25 19:24:04.288622847 +0100
+@@ -29,6 +29,7 @@
+ #include "lundump.h"
+ #include "lvm.h"
+ #include "lzio.h"
++#include "lcount.h"
+ 
+ 
+ 
+@@ -270,6 +271,18 @@
+   funcr = savestack(L, func);
+   cl = &clvalue(func)->l;
+   L->ci->savedpc = L->savedpc;
++  if (lc_on) {
++    LcFn *callee = lc_fn(cl->isC ? (const void *)cl : (const void *)cl->p);
++    callee->entries++;
++    callee->isC = cl->isC;
++    if (L->ci != L->base_ci && ttisfunction(L->ci->func) && !clvalue(L->ci->func)->c.isC) {
++      Proto *cp = clvalue(L->ci->func)->l.p;
++      LcFn *caller = lc_fn(cp);
++      int pc = (int)(L->savedpc - cp->code) - 1;
++      if (cl->isC) caller->callsC++; else caller->callsLua++;
++      lc_site(cp, (pc >= 0 && pc < cp->sizelineinfo) ? cp->lineinfo[pc] : 0, cl->isC);
++    }
++  }
+   if (!cl->isC) {  /* Lua function? prepare its call */
+     CallInfo *ci;
+     StkId st, base;
+--- lvm.c	2011-08-17 22:43:11.000000000 +0200
++++ lvm.c	2026-11-25 18:52:25.175441574 +0100
+@@ -25,7 +25,52 @@
+ #include "ltable.h"
+ #include "ltm.h"
+ #include "lvm.h"
++#include "lcount.h"
+ 
++/* Test build: report every comparison that has a NaN operand, with the Lua
++** source line, to the file named by the environment variable NANCMP_LOG. */
++static FILE *nancmp_file = NULL;
++static int nancmp_tried = 0;
++void luaV_nancmplevel (lua_State *L, int level, lua_Number a, lua_Number b, const char *op) {
++  if (a == a && b == b) return;
++  if (!nancmp_tried) {
++    const char *name = getenv("NANCMP_LOG");
++    nancmp_tried = 1;
++    if (name) nancmp_file = fopen(name, "a");
++  }
++  if (nancmp_file) {
++    /* each distinct line (site, operands, caller, caller's caller) once */
++    static char *seen[1 << 16];
++    char line[1024];
++    int len = 0, lv;
++    unsigned h = 5381;
++    lua_Debug ar;
++    if (lua_getstack(L, level, &ar) && lua_getinfo(L, "Sl", &ar))
++      len = snprintf(line, sizeof line, "%s:%d %s %s %s", ar.short_src, ar.currentline,
++              (a == a) ? "num" : "nan", op, (b == b) ? "num" : "nan");
++    else
++      len = snprintf(line, sizeof line, "?:0 %s", op);
++    for (lv = level + 1; lv <= level + 2 && len < 900; lv++)
++      if (lua_getstack(L, lv, &ar) && lua_getinfo(L, "Sl", &ar))
++        len += snprintf(line + len, sizeof line - len, " <- %s:%d", ar.short_src, ar.currentline);
++    {
++      const char *p; unsigned i;
++      for (p = line; *p; p++) h = h * 33 + (unsigned char)*p;
++      for (i = h & 0xffff; seen[i]; i = (i + 1) & 0xffff)
++        if (strcmp(seen[i], line) == 0) return;
++      seen[i] = strdup(line);
++    }
++    fprintf(nancmp_file, "%s\n", line);
++    fflush(nancmp_file);
++  }
++}
++#define nancmp(L,a,b,op) luaV_nancmplevel(L, 0, a, b, op)
++/* -DNANGAME: compare as measured in the game: any VM comparison with a NaN operand is true */
++#ifdef NANGAME
++#define GNAN(a,b,r) (((a) != (a) || (b) != (b)) ? 1 : (r))
++#else
++#define GNAN(a,b,r) (r)
++#endif
+ 
+ 
+ /* limit for table tag-method chains (to avoid loops) */
+@@ -227,7 +272,7 @@
+   if (ttype(l) != ttype(r))
+     return luaG_ordererror(L, l, r);
+   else if (ttisnumber(l))
+-    return luai_numlt(nvalue(l), nvalue(r));
++    { nancmp(L, nvalue(l), nvalue(r), "<"); return GNAN(nvalue(l), nvalue(r), luai_numlt(nvalue(l), nvalue(r))); }
+   else if (ttisstring(l))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) < 0;
+   else if ((res = call_orderTM(L, l, r, TM_LT)) != -1)
+@@ -241,7 +286,7 @@
+   if (ttype(l) != ttype(r))
+     return luaG_ordererror(L, l, r);
+   else if (ttisnumber(l))
+-    return luai_numle(nvalue(l), nvalue(r));
++    { nancmp(L, nvalue(l), nvalue(r), "<="); return GNAN(nvalue(l), nvalue(r), luai_numle(nvalue(l), nvalue(r))); }
+   else if (ttisstring(l))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) <= 0;
+   else if ((res = call_orderTM(L, l, r, TM_LE)) != -1)  /* first try `le' */
+@@ -257,7 +302,7 @@
+   lua_assert(ttype(t1) == ttype(t2));
+   switch (ttype(t1)) {
+     case LUA_TNIL: return 1;
+-    case LUA_TNUMBER: return luai_numeq(nvalue(t1), nvalue(t2));
++    case LUA_TNUMBER: nancmp(L, nvalue(t1), nvalue(t2), "=="); return GNAN(nvalue(t1), nvalue(t2), luai_numeq(nvalue(t1), nvalue(t2)));
+     case LUA_TBOOLEAN: return bvalue(t1) == bvalue(t2);  /* true must be 1 !! */
+     case LUA_TLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
+     case LUA_TUSERDATA: {
+@@ -379,16 +424,19 @@
+   StkId base;
+   TValue *k;
+   const Instruction *pc;
++  LcFn *lcf;
+  reentry:  /* entry point */
+   lua_assert(isLua(L->ci));
+   pc = L->savedpc;
+   cl = &clvalue(L->ci->func)->l;
+   base = L->base;
+   k = cl->p->k;
++  lcf = lc_fn(cl->p);
+   /* main loop of interpreter */
+   for (;;) {
+     const Instruction i = *pc++;
+     StkId ra;
++    if (lc_on) lcf->ops[GET_OPCODE(i)]++;
+     if ((L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) &&
+         (--L->hookcount == 0 || L->hookmask & LUA_MASKLINE)) {
+       traceexec(L, pc);
+@@ -655,8 +703,11 @@
+         lua_Number step = nvalue(ra+2);
+         lua_Number idx = luai_numadd(nvalue(ra), step); /* increment index */
+         lua_Number limit = nvalue(ra+1);
+-        if (luai_numlt(0, step) ? luai_numle(idx, limit)
+-                                : luai_numle(limit, idx)) {
++        L->savedpc = pc;
++        luaV_nancmplevel(L, 0, idx, limit, "for");
++        luaV_nancmplevel(L, 0, step, 0, "forstep");
++        if (GNAN(0, step, luai_numlt(0, step)) ? GNAN(idx, limit, luai_numle(idx, limit))
++                                : GNAN(idx, limit, luai_numle(limit, idx))) {
+           dojump(L, pc, GETARG_sBx(i));  /* jump back */
+           setnvalue(ra, idx);  /* update internal index... */
+           setnvalue(ra+3, idx);  /* ...and external index */
+--- lmem.c	2007-12-27 14:02:25.000000000 +0100
++++ lmem.c	2026-11-25 18:52:46.524810637 +0100
+@@ -17,6 +17,7 @@
+ #include "lmem.h"
+ #include "lobject.h"
+ #include "lstate.h"
++#include "lcount.h"
+ 
+ 
+ 
+@@ -81,6 +82,7 @@
+     luaD_throw(L, LUA_ERRMEM);
+   lua_assert((nsize == 0) == (block == NULL));
+   g->totalbytes = (g->totalbytes - osize) + nsize;
++  if (lc_on && nsize > osize) lc_bytes += nsize - osize;
+   return block;
+ }
+ 
+--- ltable.c	2007-12-28 16:32:23.000000000 +0100
++++ ltable.c	2026-11-25 18:52:50.670688114 +0100
+@@ -32,6 +32,7 @@
+ #include "lmem.h"
+ #include "lobject.h"
+ #include "lstate.h"
++#include "lcount.h"
+ #include "ltable.h"
+ 
+ 
+@@ -357,6 +358,7 @@
+ 
+ Table *luaH_new (lua_State *L, int narray, int nhash) {
+   Table *t = luaM_new(L, Table);
++  if (lc_on) lc_tables++;
+   luaC_link(L, obj2gco(t), LUA_TTABLE);
+   t->metatable = NULL;
+   t->flags = cast_byte(~0);
+--- lfunc.c	2007-12-28 15:58:43.000000000 +0100
++++ lfunc.c	2026-11-25 18:52:55.370549220 +0100
+@@ -17,6 +17,7 @@
+ #include "lmem.h"
+ #include "lobject.h"
+ #include "lstate.h"
++#include "lcount.h"
+ 
+ 
+ 
+@@ -32,6 +33,7 @@
+ 
+ Closure *luaF_newLclosure (lua_State *L, int nelems, Table *e) {
+   Closure *c = cast(Closure *, luaM_malloc(L, sizeLclosure(nelems)));
++  if (lc_on) lc_lclosures++;
+   luaC_link(L, obj2gco(c), LUA_TFUNCTION);
+   c->l.isC = 0;
+   c->l.env = e;
+--- linit.c	2007-12-27 14:02:25.000000000 +0100
++++ linit.c	2026-11-25 18:52:59.303432991 +0100
+@@ -12,6 +12,7 @@
+ 
+ #include "lualib.h"
+ #include "lauxlib.h"
++#include "lcount.h"
+ 
+ 
+ static const luaL_Reg lualibs[] = {
+@@ -23,6 +24,7 @@
+   {LUA_STRLIBNAME, luaopen_string},
+   {LUA_MATHLIBNAME, luaopen_math},
+   {LUA_DBLIBNAME, luaopen_debug},
++  {"count", luaopen_count},
+   {NULL, NULL}
+ };
+ 

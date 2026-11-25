@@ -31,6 +31,7 @@ local H = LibILP.highs
 local bit = bit
 local bxor, band, bor = bit.bxor, bit.band, bit.bor
 local floor = math.floor
+local vecNew = H.vecNew
 local type, setmetatable, getmetatable, pairs = type, setmetatable, getmetatable, pairs
 
 local TWO16 = 65536
@@ -107,9 +108,15 @@ end
 -- a >> n, 0 <= n <= 63
 local function shr64(hi, lo, n)
     if n == 0 then return hi, lo end
-    if n >= 32 then return 0, floor(hi / pow2[n - 32]) end
+    -- (floor(x / p) of a whole x and a power of two p is (x - x % p) / p, here
+    -- and in the rest of the file: the same value, exactly, without a call)
+    if n >= 32 then
+        local p = pow2[n - 32]
+        return 0, (hi - hi % p) / p
+    end
     local p = pow2[n]
-    return floor(hi / p), floor(lo / p) + (hi % p) * pow2[32 - n]
+    local h = hi % p
+    return (hi - h) / p, (lo - lo % p) / p + h * pow2[32 - n]
 end
 
 -- a << n modulo 2^64, 0 <= n <= 63
@@ -118,7 +125,8 @@ local function shl64(hi, lo, n)
     if n >= 32 then return (lo % pow2[64 - n]) * pow2[n - 32], 0 end
     local q = pow2[32 - n]
     local p = pow2[n]
-    return (hi % q) * p + floor(lo / q), (lo % q) * p
+    local l = lo % q
+    return (hi % q) * p + (lo - l) / q, l * p
 end
 
 local function xor64(ahi, alo, bhi, blo) return bxor(ahi, bhi) % TWO32, bxor(alo, blo) % TWO32 end
@@ -196,25 +204,27 @@ function HighsHashHelpers.M61() return M61_HI, M61_LO end
 function HighsHashHelpers.log2i(n)
     local x = 0
 
+    -- (floor(n / p) for a power of two p is written (n - n % p) / p: the same
+    -- value for every finite n, exactly, without a call)
     if n >= 4294967296 then
         x = x + 32
-        n = floor(n / 4294967296)
+        n = (n - n % 4294967296) / 4294967296
     end
     if n >= 65536 then
         x = x + 16
-        n = floor(n / 65536)
+        n = (n - n % 65536) / 65536
     end
     if n >= 256 then
         x = x + 8
-        n = floor(n / 256)
+        n = (n - n % 256) / 256
     end
     if n >= 16 then
         x = x + 4
-        n = floor(n / 16)
+        n = (n - n % 16) / 16
     end
     if n >= 4 then
         x = x + 2
-        n = floor(n / 4)
+        n = (n - n % 4) / 4
     end
     if n >= 2 then x = x + 1 end
 
@@ -231,12 +241,19 @@ end
 HighsHashHelpers.log2i64 = log2i64
 
 -- popcnt of a 32-bit number
+-- (For speed in Lua: the bits of each byte counted by a table, the bytes
+-- split off by exact division, where the bit-twiddling count took four
+-- bit.band and six math.floor calls. x is a whole number in [0, 2^32).)
+local bitsInByte = { [0] = 0 }
+for b = 1, 255 do bitsInByte[b] = bitsInByte[(b - b % 2) / 2] + b % 2 end
+
 local function popcnt32(x)
-    x = x - band(floor(x / 2), 0x55555555)
-    x = band(x, 0x33333333) + band(floor(x / 4), 0x33333333)
-    x = band(x + floor(x / 16), 0x0f0f0f0f)
-    -- (x * 0x01010101) >> 24: the sum of the four bytes
-    return x % 256 + floor(x / 256) % 256 + floor(x / 65536) % 256 + floor(x / 16777216)
+    local b0 = x % 256
+    x = (x - b0) / 256
+    local b1 = x % 256
+    x = (x - b1) / 256
+    local b2 = x % 256
+    return bitsInByte[b0] + bitsInByte[b1] + bitsInByte[b2] + bitsInByte[(x - b2) / 256]
 end
 
 -- popcnt(uint64_t) for a u64 given as its two halves
@@ -251,12 +268,65 @@ local function multiply_modM61(a_hi, a_lo, b_hi, b_lo)
     local alo = a_lo
     local blo = b_lo
 
+    -- The helpers' bodies are written out below, each with its operations
+    -- in its order: mul32, add64, shr64(., 29), shl64(., 3), lt64, sub64.
+    -- The 16-bit halves of the four operands, which every mul32 computes
+    -- the same way, are computed once.
+    local ahi0 = ahi % TWO16
+    local ahi1 = (ahi - ahi0) / TWO16
+    local alo0 = alo % TWO16
+    local alo1 = (alo - alo0) / TWO16
+    local bhi0 = bhi % TWO16
+    local bhi1 = (bhi - bhi0) / TWO16
+    local blo0 = blo % TWO16
+    local blo1 = (blo - blo0) / TWO16
+    local mid, m0, hi, lo
+
     -- compute the different order terms with adicities 2^64, 2^32, 2^0
-    local t64hi, t64lo = mul32(ahi, bhi)
-    local xhi, xlo = mul32(ahi, blo)
-    local yhi, ylo = mul32(bhi, alo)
-    local t32hi, t32lo = add64(xhi, xlo, yhi, ylo)
-    local t0hi, t0lo = mul32(alo, blo)
+    -- t64 = mul32(ahi, bhi)
+    mid = ahi1 * bhi0 + ahi0 * bhi1
+    m0 = mid % TWO16
+    local t64lo = ahi0 * bhi0 + m0 * TWO16
+    local t64hi = ahi1 * bhi1 + (mid - m0) / TWO16
+    if t64lo >= TWO32 then
+        t64lo = t64lo - TWO32
+        t64hi = t64hi + 1
+    end
+    -- x = mul32(ahi, blo)
+    mid = ahi1 * blo0 + ahi0 * blo1
+    m0 = mid % TWO16
+    local xlo = ahi0 * blo0 + m0 * TWO16
+    local xhi = ahi1 * blo1 + (mid - m0) / TWO16
+    if xlo >= TWO32 then
+        xlo = xlo - TWO32
+        xhi = xhi + 1
+    end
+    -- y = mul32(bhi, alo)
+    mid = bhi1 * alo0 + bhi0 * alo1
+    m0 = mid % TWO16
+    local ylo = bhi0 * alo0 + m0 * TWO16
+    local yhi = bhi1 * alo1 + (mid - m0) / TWO16
+    if ylo >= TWO32 then
+        ylo = ylo - TWO32
+        yhi = yhi + 1
+    end
+    -- t32 = add64(x, y)
+    local t32lo = xlo + ylo
+    local t32hi = xhi + yhi
+    if t32lo >= TWO32 then
+        t32lo = t32lo - TWO32
+        t32hi = t32hi + 1
+    end
+    if t32hi >= TWO32 then t32hi = t32hi - TWO32 end
+    -- t0 = mul32(alo, blo)
+    mid = alo1 * blo0 + alo0 * blo1
+    m0 = mid % TWO16
+    local t0lo = alo0 * blo0 + m0 * TWO16
+    local t0hi = alo1 * blo1 + (mid - m0) / TWO16
+    if t0lo >= TWO32 then
+        t0lo = t0lo - TWO32
+        t0hi = t0hi + 1
+    end
 
     -- Partially reduce term_0 and term_32 modulo M61() individually to not deal
     -- with a possible carry bit (thanks @https://github.com/WTFHCN for catching
@@ -265,24 +335,74 @@ local function multiply_modM61(a_hi, a_lo, b_hi, b_lo)
     -- any case and the reduced sizes do not cause troubles with the available
     -- 64 bits.
     -- term_0 = (term_0 & M61()) + (term_0 >> 61);
-    t0hi, t0lo = add64(t0hi % TWO29, t0lo, 0, floor(t0hi / TWO29))
+    -- t0 = add64(t0hi % TWO29, t0lo, 0, floor(t0hi / TWO29))
+    -- (floor(x / 2^k) of a whole x >= 0 is written (x - x % 2^k) / 2^k here
+    -- and below: the same value, exactly, without a call)
+    local h0 = t0hi % TWO29
+    lo = t0lo + (t0hi - h0) / TWO29
+    hi = h0 + 0
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    t0hi, t0lo = hi, lo
     -- term_0 += ((term_32 >> 29) + (term_32 << 32)) & M61();
-    local shi, slo = shr64(t32hi, t32lo, 29)
-    shi, slo = add64(shi, slo, t32lo, 0)
-    t0hi, t0lo = add64(t0hi, t0lo, shi % TWO29, slo)
+    -- s = shr64(t32, 29), with pow2[29] = TWO29 and pow2[32 - 29] = 8
+    local s0 = t32hi % TWO29
+    local shi, slo = (t32hi - s0) / TWO29, (t32lo - t32lo % TWO29) / TWO29 + s0 * 8
+    -- s = add64(s, t32lo, 0)
+    lo = slo + 0
+    hi = shi + t32lo
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    shi, slo = hi, lo
+    -- t0 = add64(t0, shi % TWO29, slo)
+    lo = t0lo + slo
+    hi = t0hi + shi % TWO29
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    if hi >= TWO32 then hi = hi - TWO32 end
+    t0hi, t0lo = hi, lo
 
     -- The lower 61 bits of term_0 are now the lower 61 bits of the result that
     -- we need. Now extract the upper 61 of the result so that we can compute
     -- the result of the multiplication modulo M61()
     -- u64 ab61 = (term_64 << 3) | (term_0 >> 61);
-    local abhi, ablo = shl64(t64hi, t64lo, 3)
-    abhi, ablo = or64(abhi, ablo, 0, floor(t0hi / TWO29))
+    -- ab = shl64(t64, 3), with pow2[32 - 3] = TWO29 and pow2[3] = 8
+    -- (the | is a +: the low 3 bits of ablo are zero and t0 >> 61 < 8)
+    local t64lo0 = t64lo % TWO29
+    local abhi, ablo = (t64hi % TWO29) * 8 + (t64lo - t64lo0) / TWO29, t64lo0 * 8
+    local t0hi0 = t0hi % TWO29
+    ablo = ablo + (t0hi - t0hi0) / TWO29
 
     -- finally take the result modulo M61 which is computed by exploiting
     -- that M61 is a mersenne prime, particularly, if a * b = q * 2^61 + r
     -- then a * b = (q + r) (mod 2^61 - 1)
-    local rhi, rlo = add64(t0hi % TWO29, t0lo, abhi, ablo)
-    if not lt64(rhi, rlo, M61_HI, M61_LO) then rhi, rlo = sub64(rhi, rlo, M61_HI, M61_LO) end
+    -- r = add64(t0hi % TWO29, t0lo, ab)
+    local rlo = t0lo + ablo
+    local rhi = t0hi0 + abhi
+    if rlo >= TWO32 then
+        rlo = rlo - TWO32
+        rhi = rhi + 1
+    end
+    if rhi >= TWO32 then rhi = rhi - TWO32 end
+    -- if not lt64(r, M61) then r = sub64(r, M61) end
+    if not (rhi < M61_HI or (rhi == M61_HI and rlo < M61_LO)) then
+        lo = rlo - M61_LO
+        hi = rhi - M61_HI
+        if lo < 0 then
+            lo = lo + TWO32
+            hi = hi - 1
+        end
+        if hi < 0 then hi = hi + TWO32 end
+        rhi, rlo = hi, lo
+    end
     return rhi, rlo
 end
 HighsHashHelpers.multiply_modM61 = multiply_modM61
@@ -301,7 +421,7 @@ local function modexp_M61(a_hi, a_lo, e)
         if e % 2 == 1 then rhi, rlo = multiply_modM61(rhi, rlo, a_hi, a_lo) end
 
         -- shift to next bit
-        e = floor(e / 2)
+        e = (e - e % 2) / 2
     end
 
     return rhi, rlo
@@ -316,7 +436,8 @@ function HighsHashHelpers.M31() return M31 end
 local function multiply_modM31(a, b)
     local hi, lo = mul32(a, b)
     -- result = (result >> 31) + (result & M31());
-    local result = (hi * 2 + floor(lo / TWO31)) + lo % TWO31
+    local l = lo % TWO31
+    local result = (hi * 2 + (lo - l) / TWO31) + l
     if result >= M31 then result = result - M31 end
     return result
 end
@@ -334,7 +455,7 @@ local function modexp_M31(a, e)
         if e % 2 == 1 then result = multiply_modM31(result, a) end
 
         -- shift to next bit
-        e = floor(e / 2)
+        e = (e - e % 2) / 2
     end
 
     return result
@@ -371,16 +492,51 @@ local function pair_hash(k, a, b)
         lo = lo - TWO32
         hi = hi + 1
     end
-    return (hi + mullo32(xhi, ylo) + mullo32(xlo, yhi)) % TWO32, lo
+    -- mullo32(xhi, ylo) and mullo32(xlo, yhi), written out; the halves of
+    -- ylo (b0, b1) and of xlo (a0, a1) are those computed above
+    local c0 = xhi % TWO16
+    local c1 = (xhi - c0) / TWO16
+    local m1 = (c0 * b0 + ((c1 * b0 + c0 * b1) % TWO16) * TWO16) % TWO32
+    local d0 = yhi % TWO16
+    local d1 = (yhi - d0) / TWO16
+    local m2 = (a0 * d0 + ((a1 * d0 + a0 * d1) % TWO16) * TWO16) % TWO32
+    return (hi + m1 + m2) % TWO32, lo
 end
 HighsHashHelpers.pair_hash = pair_hash
 
 -- hash += x; hash = (hash >> 61) + (hash & M61()); if (hash >= M61()) hash -= M61();
 local function addAndReduceM61(hhi, hlo, xhi, xlo)
     hhi, hlo = add64(hhi, hlo, xhi, xlo)
-    hhi, hlo = add64(0, floor(hhi / TWO29), hhi % TWO29, hlo)
+    local h = hhi % TWO29
+    hhi, hlo = add64(0, (hhi - h) / TWO29, h, hlo)
     if not lt64(hhi, hlo, M61_HI, M61_LO) then hhi, hlo = sub64(hhi, hlo, M61_HI, M61_LO) end
     return hhi, hlo
+end
+
+-- The power of the random constant that sparse_combine and
+-- sparse_inverse_combine take for an index (c[index % 64] restricted to 61
+-- bits, raised by modexp_M61 to (index >> 6) + 1) depends on the index alone.
+-- For speed in Lua it is kept once computed, for the indices 0 ..
+-- POWER_MEMO_CAP - 1 (a plain array each for hi and lo, at most 2 x 32768
+-- numbers, filled as indices come); any other index is computed every time.
+-- A solve hashes the same rows and columns over and over (97 to 99 % of the
+-- calls on the planner models and the in-game benchmark's model).
+local POWER_MEMO_CAP = 32768
+local powerHi, powerLo = {}, {}
+local function indexPower(index)
+    -- (the NaN test is H.isnan's, made before the range test)
+    if not (index ~= index or (index == 0 and index == 1)) and index >= 0 and index < POWER_MEMO_CAP
+        and index % 1 == 0 then
+        local thi = powerHi[index]
+        if thi ~= nil then return thi, powerLo[index] end
+        local i = index % 64
+        local tlo
+        thi, tlo = modexp_M61(chi[i] % TWO29, clo[i], (index - i) / 64 + 1)
+        powerHi[index], powerLo[index] = thi, tlo
+        return thi, tlo
+    end
+    local i = index % 64
+    return modexp_M61(chi[i] % TWO29, clo[i], (index - index % 64) / 64 + 1)
 end
 
 -- static void sparse_combine(u64& hash, HighsInt index, u64 value): the hash
@@ -406,15 +562,31 @@ function HighsHashHelpers.sparse_combine(hash_hi, hash_lo, index, value_hi, valu
     -- make sure that the constant has at most 61 bits, as otherwise the modulo
     -- algorithm for multiplication mod M61 might not work properly due to
     -- overflow
-    local i = index % 64
-    local ahi, alo = chi[i] % TWO29, clo[i]
-    -- static_cast<u64>(index) >> 6 (index is not negative)
-    local degree = floor(index / 64) + 1
-
-    local thi, tlo = modexp_M61(ahi, alo, degree)
+    -- i = index % 64; a = c[i] & M61; degree = static_cast<u64>(index) >> 6 + 1
+    -- (index is not negative); t = modexp_M61(a, degree)
+    local thi, tlo = indexPower(index)
     if value_hi ~= nil then
         -- make sure input value is never zero and at most 61bits are used
         -- value = ((value << 1) & M61()) | 1;
+        local vhi, vlo = shl64(value_hi, value_lo, 1)
+        vhi = vhi % TWO29
+        vlo = vlo + 1 -- the low bit is zero after the shift
+        thi, tlo = multiply_modM61(vhi, vlo, thi, tlo)
+    end
+    return addAndReduceM61(hash_hi, hash_lo, thi, tlo)
+end
+
+-- sparse_combine in two halves, for a caller that combines many values with
+-- the same index: sparse_power(index) returns the power t (hi, lo) for the
+-- index (kept, as above), sparse_combine_power(hash_hi, hash_lo, thi, tlo,
+-- value_hi, value_lo) the rest of sparse_combine with that t. Together they
+-- compute what sparse_combine(hash_hi, hash_lo, index, value_hi, value_lo)
+-- computes, the same operations in the same order (value_hi nil: the
+-- overload without a value).
+HighsHashHelpers.sparse_power = indexPower
+
+function HighsHashHelpers.sparse_combine_power(hash_hi, hash_lo, thi, tlo, value_hi, value_lo)
+    if value_hi ~= nil then
         local vhi, vlo = shl64(value_hi, value_lo, 1)
         vhi = vhi % TWO29
         vlo = vlo + 1 -- the low bit is zero after the shift
@@ -431,11 +603,8 @@ function HighsHashHelpers.sparse_inverse_combine(hash_hi, hash_lo, index, value_
     -- very useful routine for symmetry detection. During partition refinement
     -- the hashes do not need to be recomputed but can be updated with this
     -- procedure.
-    local i = index % 64
-    local ahi, alo = chi[i] % TWO29, clo[i]
-    local degree = floor(index / 64) + 1
-
-    local thi, tlo = modexp_M61(ahi, alo, degree)
+    -- t = modexp_M61(c[index % 64] & M61, (index >> 6) + 1), as in sparse_combine
+    local thi, tlo = indexPower(index)
     if value_hi ~= nil then
         -- make sure input value is never zero and at most 61bits are used
         local vhi, vlo = shl64(value_hi, value_lo, 1)
@@ -452,7 +621,7 @@ end
 -- value = (pair_hash<0>(static_cast<u32>(value), value >> 32) >> 33) | 1;
 local function value31(value_hi, value_lo)
     local hi = pair_hash(0, value_lo, value_hi)
-    local v = floor(hi / 2)
+    local v = (hi - hi % 2) / 2
     if v % 2 == 0 then v = v + 1 end
     return v
 end
@@ -467,11 +636,12 @@ function HighsHashHelpers.sparse_combine32(hash, index, value_hi, value_lo)
     -- algorithm for multiplication mod M31 might not work properly due to
     -- overflow
     local a = clo[index % 64] % TWO31
-    local degree = floor(index / 64) + 1
+    local degree = (index - index % 64) / 64 + 1
 
     local result = hash
     result = result + multiply_modM31(value, modexp_M31(a, degree))
-    result = floor(result / TWO31) + result % TWO31
+    local r = result % TWO31
+    result = (result - r) / TWO31 + r
     if result >= M31 then result = result - M31 end
     return result
 end
@@ -481,12 +651,13 @@ function HighsHashHelpers.sparse_inverse_combine32(hash, index, value_hi, value_
     local value = value31(value_hi, value_lo)
 
     local a = clo[index % 64] % TWO31
-    local degree = floor(index / 64) + 1
+    local degree = (index - index % 64) / 64 + 1
     -- add the additive inverse (M31() - hashvalue) instead of the hash value
     -- itself
     local result = hash
     result = result + M31 - multiply_modM31(value, modexp_M31(a, degree))
-    result = floor(result / TWO31) + result % TWO31
+    local r = result % TWO31
+    result = (result - r) / TWO31 + r
     if result >= M31 then result = result - M31 end
     return result
 end
@@ -510,7 +681,7 @@ local function vector_hash(words, numWords)
         -- numBytes = min(dataend - dataptr, 256), in words here
         local numWordsChunk = dataend - dataptr
         if numWordsChunk > 64 then numWordsChunk = 64 end
-        local numPairs = floor((numWordsChunk + 1) / 2)
+        local numPairs = (numWordsChunk + 1 - (numWordsChunk + 1) % 2) / 2
         -- the last pair has 8 bytes, or 4 if the number of words is odd
         local lastPairWords = numWordsChunk - (numPairs - 1) * 2
         local c0hi, c0lo, c1hi, c1lo = 0, 0, 0, 0
@@ -573,8 +744,8 @@ local function hash_words(w, n)
     if n > 16 then return vector_hash(w, n) end
     -- numPairs pairs: the first floor(numPairs / 2) are summed on the left of
     -- the xor, the others on its right, shifted down by 32
-    local numPairs = floor((n + 1) / 2)
-    local numLeft = floor(numPairs / 2)
+    local numPairs = (n + 1 - (n + 1) % 2) / 2
+    local numLeft = (numPairs - numPairs % 2) / 2
     local lhi, llo = 0, 0
     local rhi, rlo = 0, 0
     for k = 0, numPairs - 1 do
@@ -592,11 +763,90 @@ end
 HighsHashHelpers.hash_words = hash_words
 
 -- hash of a 4-byte integer (HighsInt, int, uint32_t)
+--
+-- (For speed in Lua the two pair_hash calls are written out: pair_hash(k,
+-- b0, 0) is pair_hash's body with b = 0, where y = c[2k + 1] + 0 has no carry
+-- (clo < 2^32), so y and its 16-bit halves are the constants below, and
+-- only the halves of x are computed. The operations are pair_hash's.)
+local Y1LO, Y1HI = clo[3], chi[3] -- k = 1
+local Y1B0 = Y1LO % TWO16
+local Y1B1 = (Y1LO - Y1B0) / TWO16
+local Y1D0 = Y1HI % TWO16
+local Y1D1 = (Y1HI - Y1D0) / TWO16
+local Y0LO, Y0HI = clo[1], chi[1] -- k = 0
+local Y0B0 = Y0LO % TWO16
+local Y0B1 = (Y0LO - Y0B0) / TWO16
+local Y0D0 = Y0HI % TWO16
+local Y0D1 = (Y0HI - Y0D0) / TWO16
+local X1LO, X1HI, X0LO, X0HI = clo[2], chi[2], clo[0], chi[0]
+
+local function hashIntOf(v) -- v = val % 2^32
+    -- hi, lo = pair_hash(1, v, 0)
+    local xlo = v + X1LO
+    local xhi = X1HI
+    if xlo >= TWO32 then
+        xlo = xlo - TWO32
+        xhi = xhi + 1
+        if xhi >= TWO32 then xhi = xhi - TWO32 end
+    end
+    local a0 = xlo % TWO16
+    local a1 = (xlo - a0) / TWO16
+    local mid = a1 * Y1B0 + a0 * Y1B1
+    local m0 = mid % TWO16
+    local lo = a0 * Y1B0 + m0 * TWO16
+    local hi = a1 * Y1B1 + (mid - m0) / TWO16
+    if lo >= TWO32 then
+        lo = lo - TWO32
+        hi = hi + 1
+    end
+    local c0 = xhi % TWO16
+    local c1 = (xhi - c0) / TWO16
+    local m1 = (c0 * Y1B0 + ((c1 * Y1B0 + c0 * Y1B1) % TWO16) * TWO16) % TWO32
+    local m2 = (a0 * Y1D0 + ((a1 * Y1D0 + a0 * Y1D1) % TWO16) * TWO16) % TWO32
+    local hi1, lo1 = (hi + m1 + m2) % TWO32, lo
+    -- hi0 = pair_hash(0, v, 0)
+    xlo = v + X0LO
+    xhi = X0HI
+    if xlo >= TWO32 then
+        xlo = xlo - TWO32
+        xhi = xhi + 1
+        if xhi >= TWO32 then xhi = xhi - TWO32 end
+    end
+    a0 = xlo % TWO16
+    a1 = (xlo - a0) / TWO16
+    mid = a1 * Y0B0 + a0 * Y0B1
+    m0 = mid % TWO16
+    lo = a0 * Y0B0 + m0 * TWO16
+    hi = a1 * Y0B1 + (mid - m0) / TWO16
+    if lo >= TWO32 then hi = hi + 1 end
+    c0 = xhi % TWO16
+    c1 = (xhi - c0) / TWO16
+    m1 = (c0 * Y0B0 + ((c1 * Y0B0 + c0 * Y0B1) % TWO16) * TWO16) % TWO32
+    m2 = (a0 * Y0D0 + ((a1 * Y0D0 + a0 * Y0D1) % TWO16) * TWO16) % TWO32
+    local hi0 = (hi + m1 + m2) % TWO32
+    return hi1, bxor(lo1, hi0) % TWO32
+end
+
+-- The hash of an integer key is kept once computed, for keys 0 ..
+-- HASH_MEMO_CAP - 1 (after the C++'s conversion to 32 bits; a plain array
+-- each for hi and lo, at most 2 x 32768 numbers): the keys of the hash trees
+-- and tables are row, column and clique indices, hashed again on every
+-- lookup (97 to 99 % of the calls repeat a key on the planner models and the
+-- in-game benchmark's model). Any other key is hashed every time.
+local HASH_MEMO_CAP = 32768
+local hashHi, hashLo = {}, {}
 local function hash_int(val)
-    local b0 = val % TWO32
-    local hi, lo = pair_hash(1, b0, 0)
-    local hi0 = pair_hash(0, b0, 0)
-    return hi, bxor(lo, hi0) % TWO32
+    local v = val % TWO32
+    -- (the NaN test is H.isnan's, made before the range test)
+    if not (v ~= v or (v == 0 and v == 1)) and v < HASH_MEMO_CAP and v % 1 == 0 then
+        local hi = hashHi[v]
+        if hi ~= nil then return hi, hashLo[v] end
+        local lo
+        hi, lo = hashIntOf(v)
+        hashHi[v], hashLo[v] = hi, lo
+        return hi, lo
+    end
+    return hashIntOf(v)
 end
 HighsHashHelpers.hash_int = hash_int
 
@@ -758,8 +1008,10 @@ local function makeEmptyTable(self, capacity)
     self.numElements = 0
 
     -- metadata is zero where a slot is free, entries[i] is nil there
-    local metadata = {}
-    for i = 0, capacity - 1 do metadata[i] = 0 end
+    -- (made by vecNew, which sizes the table once, and without its n: the
+    -- same entries as a loop setting metadata[i] = 0 for i = 0 .. capacity - 1)
+    local metadata = vecNew(capacity, 0)
+    metadata.n = nil
     self.metadata = metadata
     self.entries = {}
 end
@@ -818,9 +1070,11 @@ local function findPosition(self, key)
     local shift = self.numHashShift
     local startPos
     if shift >= 32 then
-        startPos = floor(hhi / pow2[shift - 32])
+        local p = pow2[shift - 32]
+        startPos = (hhi - hhi % p) / p
     else
-        startPos = hhi * pow2[32 - shift] + floor(hlo / pow2[shift])
+        local p = pow2[shift]
+        startPos = hhi * pow2[32 - shift] + (hlo - hlo % p) / p
     end
     local tableSizeMask = self.tableSizeMask
     local capacity = tableSizeMask + 1
@@ -879,7 +1133,7 @@ insertEntry = function(self, entry)
     if found then return false end
 
     local capacity = self.tableSizeMask + 1
-    if self.numElements == floor(capacity * 7 / 8) or pos == maxPos then
+    if self.numElements == (capacity * 7 - capacity * 7 % 8) / 8 or pos == maxPos then
         growTable(self)
         return insertEntry(self, entry)
     end
@@ -939,7 +1193,7 @@ function HighsHashTable:index(key)
     if found then return self.entries[pos] end
 
     local capacity = self.tableSizeMask + 1
-    if self.numElements == floor(capacity * 7 / 8) or pos == maxPos then
+    if self.numElements == (capacity * 7 - capacity * 7 % 8) / 8 or pos == maxPos then
         growTable(self)
         return self:index(key)
     end

@@ -12,6 +12,8 @@
 local H = LibILP.highs
 
 local HighsCDouble = H.HighsCDouble
+local pairDiv, pairTimesNum, pairFloor = HighsCDouble.pairDiv, HighsCDouble.pairTimesNum, HighsCDouble.pairFloor
+local pairPlusNum, pairMinus = HighsCDouble.pairPlusNum, HighsCDouble.pairMinus
 
 local math_abs, math_floor, math_fmod, math_frexp, math_max, math_min = math.abs, math.floor, math.fmod, math.frexp,
     math.max, math.min
@@ -95,43 +97,55 @@ end
 local gcd = HighsIntegers.gcd
 
 -- computes a rational approximation with given maximal denominator
+-- (For speed in Lua, the HighsCDouble locals xi and fraction are held as
+-- pairs hi, lo and the operators are written out on them: `xi - ai` is
+-- minus(xi, ai), `1.0 / fraction` is HighsCDouble.pairDiv(1.0, 0.0, ...),
+-- the body of the operator; the int64_t m[4] is four locals.)
 function HighsIntegers.denominator(x, eps, maxdenom)
     local ai = trunc(x)
-    local m = { [0] = ai, 1, 1, 0 }
+    local m0, m1, m2, m3 = ai, 1, 1, 0
 
-    local xi = HighsCDouble.new(x)
-    local fraction = xi - ai
+    -- xi = HighsCDouble.new(x); fraction = xi - ai
+    local xhi, xlo = x, 0.0
+    local b = -ai
+    local s = xhi + b
+    local z = s - xhi
+    local fhi, flo = s, ((xhi - (s - z)) + (b - z)) + xlo
 
-    while fraction:gt(eps) do
-        xi = 1.0 / fraction
-        if xi:double() > 9007199254740992 then break end -- double(int64_t{1} << 53)
+    while fhi + flo > eps do
+        xhi, xlo = pairDiv(1.0, 0.0, fhi, flo)
+        if xhi + xlo > 9007199254740992 then break end -- double(int64_t{1} << 53)
 
-        ai = trunc(xi:double())
-        local t = m[2] * ai + m[3]
+        ai = trunc(xhi + xlo)
+        local t = m2 * ai + m3
         if t > maxdenom then break end
 
-        m[3] = m[2]
-        m[2] = t
+        m3 = m2
+        m2 = t
 
-        t = m[0] * ai + m[1]
-        m[1] = m[0]
-        m[0] = t
+        t = m0 * ai + m1
+        m1 = m0
+        m0 = t
 
-        fraction = xi - ai
+        -- fraction = xi - ai
+        b = -ai
+        s = xhi + b
+        z = s - xhi
+        fhi, flo = s, ((xhi - (s - z)) + (b - z)) + xlo
     end
 
-    ai = idiv(maxdenom - m[3], m[2])
-    m[1] = m[1] + m[0] * ai
-    m[3] = m[3] + m[2] * ai
+    ai = idiv(maxdenom - m3, m2)
+    m1 = m1 + m0 * ai
+    m3 = m3 + m2 * ai
 
-    local x0 = m[0] / m[2]
-    local x1 = m[1] / m[3]
+    local x0 = m0 / m2
+    local x1 = m1 / m3
     x = math_abs(x)
     local err0 = math_abs(x - x0)
     local err1 = math_abs(x - x1)
 
-    if err0 < err1 then return m[2] end
-    return m[3]
+    if err0 < err1 then return m2 end
+    return m3
 end
 
 local denominator = HighsIntegers.denominator
@@ -175,42 +189,51 @@ function HighsIntegers.integralScale(vals, numVals, deltadown, deltaup)
     local startdenom = denom
     -- now check if the values are integral and if not compute a common
     -- denominator for their remaining fraction
-    local val = startdenom * HighsCDouble.new(vals[0])
-    local downval = HighsCDouble.floor(val + deltaup)
-    local fraction = val - downval
+    --
+    -- (For speed in Lua, the HighsCDouble values val, downval and fraction
+    -- are held as pairs hi, lo, each operator replaced by the pair form that
+    -- is its body: d * HighsCDouble(v) is pairTimesNum(v, 0.0, d), x +
+    -- deltaup pairPlusNum, floor pairFloor, x - y pairMinus, double(x) and
+    -- the comparison x > deltadown are on hi + lo.)
+    local vhi, vlo = pairTimesNum(vals[0], 0.0, startdenom)
+    local dhi, dlo = pairFloor(pairPlusNum(vhi, vlo, deltaup))
+    local fhi, flo = pairMinus(vhi, vlo, dhi, dlo)
 
-    if fraction:gt(deltadown) then
+    if fhi + flo > deltadown then
         -- use a continued fraction algorithm to compute small missing
         -- denominators for the remaining fraction
-        denom = denom * denominator(fraction:double(), deltaup, 1000)
-        val = denom * HighsCDouble.new(vals[0])
-        downval = HighsCDouble.floor(val + deltaup)
-        fraction = val - downval
+        denom = denom * denominator(fhi + flo, deltaup, 1000)
+        vhi, vlo = pairTimesNum(vals[0], 0.0, denom)
+        dhi, dlo = pairFloor(pairPlusNum(vhi, vlo, deltaup))
+        fhi, flo = pairMinus(vhi, vlo, dhi, dlo)
 
         -- if this is not sufficient for reaching integrality, we stop here
-        if fraction:gt(deltadown) then return 0.0 end
+        if fhi + flo > deltadown then return 0.0 end
     end
 
-    local currgcd = trunc(math_abs(downval:double()))
+    local currgcd = trunc(math_abs(dhi + dlo))
 
     for i = 1, numVals - 1 do
-        val = denom * HighsCDouble.new(vals[i])
-        downval = HighsCDouble.floor(val + deltaup)
-        fraction = val - downval
+        local v = vals[i]
+        vhi, vlo = pairTimesNum(v, 0.0, denom)
+        dhi, dlo = pairFloor(pairPlusNum(vhi, vlo, deltaup))
+        fhi, flo = pairMinus(vhi, vlo, dhi, dlo)
 
-        if fraction:gt(deltadown) then
-            val = startdenom * HighsCDouble.new(vals[i])
-            fraction = val - HighsCDouble.floor(val)
-            denom = denom * denominator(fraction:double(), deltaup, 1000)
-            val = denom * HighsCDouble.new(vals[i])
-            downval = HighsCDouble.floor(val + deltaup)
-            fraction = val - downval
+        if fhi + flo > deltadown then
+            vhi, vlo = pairTimesNum(v, 0.0, startdenom)
+            -- fraction = val - HighsCDouble.floor(val)
+            local ghi, glo = pairFloor(vhi, vlo)
+            fhi, flo = pairMinus(vhi, vlo, ghi, glo)
+            denom = denom * denominator(fhi + flo, deltaup, 1000)
+            vhi, vlo = pairTimesNum(v, 0.0, denom)
+            dhi, dlo = pairFloor(pairPlusNum(vhi, vlo, deltaup))
+            fhi, flo = pairMinus(vhi, vlo, dhi, dlo)
 
-            if fraction:gt(deltadown) then return 0.0 end
+            if fhi + flo > deltadown then return 0.0 end
         end
 
         if currgcd ~= 1 then
-            currgcd = gcd(currgcd, trunc(downval:double()))
+            currgcd = gcd(currgcd, trunc(dhi + dlo))
 
             -- if the denominator is large, divide by the current gcd to prevent
             -- unnecessary overflows

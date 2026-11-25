@@ -63,6 +63,10 @@ local partial_insertion_sort_limit = 8
 -- Must be multiple of 8 due to loop unrolling, and < 256 to fit in unsigned char.
 local block_size = 64
 
+-- Offset blocks of partition_right_branchless not in use (offsetPool[1 ..
+-- offsetPoolN]), so that a partition does not make two tables each time.
+local offsetPool, offsetPoolN = {}, 0
+
 -- std::less and std::greater
 local function less(a, b)
     if type(a) == "table" then
@@ -233,8 +237,19 @@ local function partition_right_branchless(v, begin, end_, comp)
         -- The following branchless partitioning is derived from "BlockQuicksort: How Branch
         -- Mispredictions don't affect Quicksort" by Stefan Edelkamp and Armin Weiss, but
         -- heavily micro-optimized.
-        local offsets_l = {}
-        local offsets_r = {}
+        -- (the two offset blocks are taken from a pool and given back below:
+        -- every entry is written before it is read, as in the C++'s
+        -- uninitialised arrays, so what a block held before does not matter;
+        -- a sort cut short by an error or an abandoned coroutine just does
+        -- not give its blocks back)
+        local offsets_l, offsets_r
+        if offsetPoolN >= 2 then
+            offsets_l, offsets_r = offsetPool[offsetPoolN], offsetPool[offsetPoolN - 1]
+            offsetPool[offsetPoolN], offsetPool[offsetPoolN - 1] = nil, nil
+            offsetPoolN = offsetPoolN - 2
+        else
+            offsets_l, offsets_r = {}, {}
+        end
 
         local offsets_l_base = first
         local offsets_r_base = last
@@ -307,6 +322,11 @@ local function partition_right_branchless(v, begin, end_, comp)
                 first = first + 1
             end
             last = first
+        end
+
+        if offsetPoolN < 8 then
+            offsetPool[offsetPoolN + 1], offsetPool[offsetPoolN + 2] = offsets_r, offsets_l
+            offsetPoolN = offsetPoolN + 2
         end
     end
 

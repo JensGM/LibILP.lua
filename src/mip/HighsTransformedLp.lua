@@ -77,10 +77,18 @@ function HighsTransformedLp.new(lprelaxation, implications, globaldom)
     vecResize(simpleUbDist, numTransformedCol, 0.0)
     vecResize(lbDist, numTransformedCol, 0.0)
     vecResize(ubDist, numTransformedCol, 0.0)
+    -- bestVlb.resize(numTransformedCol, std::make_pair(-1, VarBound())), the
+    -- same for bestVub: every entry starts as one shared pair per vector. No
+    -- code writes to an entry whose column is -1 (the constructor and
+    -- transform replace such an entry, or write only where the column is not
+    -- -1, and nothing outside this file sees the vectors), so the shared pair
+    -- is read as the C++'s separate copies would be.
+    local defaultVlb = { first = -1, second = VarBound.new() }
+    local defaultVub = { first = -1, second = VarBound.new() }
     for i = 0, numTransformedCol - 1 do
         if i % 256 == 255 then H.tick() end -- (the port's yield point)
-        bestVlb[i] = { first = -1, second = VarBound.new() }
-        bestVub[i] = { first = -1, second = VarBound.new() }
+        bestVlb[i] = defaultVlb
+        bestVub[i] = defaultVub
     end
     bestVlb.n, bestVub.n = numTransformedCol, numTransformedCol
     vecResize(self.boundTypes, numTransformedCol, kUnused)
@@ -226,26 +234,41 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
         return lprelaxation:slackUpper(col - slackOffset, globaldom_)
     end
 
-    local remove = function(position)
-        numNz = numNz - 1
-        inds[position] = inds[numNz]
-        vals[position] = vals[numNz]
-        inds[numNz] = 0
-        vals[numNz] = 0
-    end
+    -- (the first loop below has getLb, getUb, remove and tmpRhs.sub written
+    -- out: the same reads, calls and operations in the same order; the
+    -- domain's bound vectors are the same tables throughout, nothing in the
+    -- loop replaces them, and the option is not changed)
+    local col_lower, col_upper = globaldom_.col_lower_, globaldom_.col_upper_
+    local small_matrix_value = mip.options_mip_.small_matrix_value
 
     local i = 0
     while i < numNz do
         if i % 32 == 31 then H.tick() end -- (the port's yield point)
         local col = inds[i]
 
-        local lb = getLb(col)
-        local ub = getUb(col)
+        local lb, ub
+        if col < slackOffset then
+            lb = col_lower[col]
+            ub = col_upper[col]
+        else
+            lb = lprelaxation:slackLower(col - slackOffset, globaldom_)
+            ub = lprelaxation:slackUpper(col - slackOffset, globaldom_)
+        end
 
         local nextElement = false
-        if ub - lb < mip.options_mip_.small_matrix_value then
-            thi, tlo = pairSubNum(thi, tlo, stdmin(lb, ub) * vals[i])
-            remove(i)
+        if ub - lb < small_matrix_value then
+            -- tmpRhs -= std::min(lb, ub) * vals[i]
+            local a = -(stdmin(lb, ub) * vals[i])
+            local x = a + thi
+            local z = x - a
+            tlo = tlo + ((a - (x - z)) + (thi - z))
+            thi = x
+            -- remove(i)
+            numNz = numNz - 1
+            inds[i] = inds[numNz]
+            vals[i] = vals[numNz]
+            inds[numNz] = 0
+            vals[numNz] = 0
             nextElement = true -- continue (without moving to the next element)
         end
 
@@ -255,17 +278,19 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 return false, rhs, integersPositive
             end
 
+            local vub, vlb = bestVub[col], bestVlb[col]
+
             -- the code below uses the difference between the column upper and lower
             -- bounds as the upper bound for the slack from the variable upper bound
             -- constraint (upper[j] = ub - lb) and thus assumes that the variable upper
             -- bound constraints are tight. this assumption may not be satisfied when
             -- new bound changes were derived during cut generation and, therefore, we
             -- tighten the best variable upper bound.
-            if bestVub[col].first ~= -1 and bestVub[col].second:maxValue() > ub + feastol then
-                local redundant = mip.mipdata_.implications:cleanupVub(col, bestVub[col].first, bestVub[col].second,
+            if vub.first ~= -1 and vub.second:maxValue() > ub + feastol then
+                local redundant = mip.mipdata_.implications:cleanupVub(col, vub.first, vub.second,
                     ub, false)
                 if redundant then
-                    bestVub[col].first = -1
+                    vub.first = -1
                     ubDist[col] = simpleUbDist[col]
                     boundDist[col] = stdmin(lbDist[col], ubDist[col])
                 end
@@ -277,11 +302,11 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
             -- bound constraints are tight. this assumption may not be satisfied when
             -- new bound changes were derived during cut generation and, therefore, we
             -- tighten the best variable lower bound.
-            if bestVlb[col].first ~= -1 and bestVlb[col].second:minValue() < lb - feastol then
-                local redundant = mip.mipdata_.implications:cleanupVlb(col, bestVlb[col].first, bestVlb[col].second,
+            if vlb.first ~= -1 and vlb.second:minValue() < lb - feastol then
+                local redundant = mip.mipdata_.implications:cleanupVlb(col, vlb.first, vlb.second,
                     lb, false)
                 if redundant then
-                    bestVlb[col].first = -1
+                    vlb.first = -1
                     lbDist[col] = simpleLbDist[col]
                     boundDist[col] = stdmin(lbDist[col], ubDist[col])
                 end
@@ -329,9 +354,9 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                     end
                     i = i + 1
                     nextElement = true
-                elseif bestVlb[col].first == -1 or ubDist[col] < lbDist[col] - feastol then
+                elseif vlb.first == -1 or ubDist[col] < lbDist[col] - feastol then
                     boundTypes[col] = kVariableUb
-                elseif bestVub[col].first == -1 or lbDist[col] < ubDist[col] - feastol then
+                elseif vub.first == -1 or lbDist[col] < ubDist[col] - feastol then
                     boundTypes[col] = kVariableLb
                 elseif vals[i] > 0 then
                     boundTypes[col] = kVariableUb
@@ -340,7 +365,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                 end
             else
                 if lbDist[col] < ubDist[col] - feastol then
-                    if bestVlb[col].first == -1 then
+                    if vlb.first == -1 then
                         boundTypes[col] = kSimpleLb
                     elseif preferVbds or vals[i] > 0 or simpleLbDist[col] > lbDist[col] + feastol then
                         boundTypes[col] = kVariableLb
@@ -348,7 +373,7 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                         boundTypes[col] = kSimpleLb
                     end
                 elseif ubDist[col] < lbDist[col] - feastol then
-                    if bestVub[col].first == -1 then
+                    if vub.first == -1 then
                         boundTypes[col] = kSimpleUb
                     elseif preferVbds or vals[i] < 0 or simpleUbDist[col] > ubDist[col] + feastol then
                         boundTypes[col] = kVariableUb
@@ -356,17 +381,17 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
                         boundTypes[col] = kSimpleUb
                     end
                 elseif vals[i] > 0 then
-                    if bestVlb[col].first ~= -1 then
+                    if vlb.first ~= -1 then
                         boundTypes[col] = kVariableLb
-                    elseif preferVbds and bestVub[col].first ~= -1 then
+                    elseif preferVbds and vub.first ~= -1 then
                         boundTypes[col] = kVariableUb
                     else
                         boundTypes[col] = kSimpleLb
                     end
                 else
-                    if bestVub[col].first ~= -1 then
+                    if vub.first ~= -1 then
                         boundTypes[col] = kVariableUb
-                    elseif preferVbds and bestVlb[col].first ~= -1 then
+                    elseif preferVbds and vlb.first ~= -1 then
                         boundTypes[col] = kVariableLb
                     else
                         boundTypes[col] = kSimpleUb
@@ -376,45 +401,52 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
 
             if not nextElement then
                 local bt = boundTypes[col]
+                -- (each branch that relaxes the column away ends with remove(i))
+                local relax = false
                 if bt == kSimpleLb then
                     if vals[i] > 0 then
                         -- relax away using lower bound
                         thi, tlo = pairSubNum(thi, tlo, lb * vals[i])
                         boundTypes[col] = oldBoundType
-                        remove(i)
-                        nextElement = true
+                        relax = true
                     end
                 elseif bt == kSimpleUb then
                     if vals[i] < 0 then
                         -- relax away using upper bound
                         thi, tlo = pairSubNum(thi, tlo, ub * vals[i])
                         boundTypes[col] = oldBoundType
-                        remove(i)
-                        nextElement = true
+                        relax = true
                     end
                 elseif bt == kVariableLb then
-                    thi, tlo = pairSubNum(thi, tlo, bestVlb[col].second.constant * vals[i])
-                    vectorsum:add(bestVlb[col].first, vals[i] * bestVlb[col].second.coef)
+                    thi, tlo = pairSubNum(thi, tlo, vlb.second.constant * vals[i])
+                    vectorsum:add(vlb.first, vals[i] * vlb.second.coef)
                     if vals[i] > 0 then
                         boundTypes[col] = oldBoundType
-                        remove(i)
-                        nextElement = true
+                        relax = true
                     end
                 elseif bt == kVariableUb then
-                    thi, tlo = pairSubNum(thi, tlo, bestVub[col].second.constant * vals[i])
-                    vectorsum:add(bestVub[col].first, vals[i] * bestVub[col].second.coef)
+                    thi, tlo = pairSubNum(thi, tlo, vub.second.constant * vals[i])
+                    vectorsum:add(vub.first, vals[i] * vub.second.coef)
                     vals[i] = -vals[i]
                     if vals[i] > 0 then
                         boundTypes[col] = oldBoundType
-                        remove(i)
-                        nextElement = true
+                        relax = true
                     end
                 else -- kUnused
                     vectorsum:clear()
                     return false, rhs, integersPositive
                 end
-                -- move to next element
-                if not nextElement then i = i + 1 end
+                if relax then
+                    -- remove(i)
+                    numNz = numNz - 1
+                    inds[i] = inds[numNz]
+                    vals[i] = vals[numNz]
+                    inds[numNz] = 0
+                    vals[numNz] = 0
+                else
+                    -- move to next element
+                    i = i + 1
+                end
             end
         end
     end
@@ -445,7 +477,12 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
         inds.n = numNz
 
         vecResize(vals, numNz, 0.0)
-        for j = 0, numNz - 1 do vals[j] = vectorsum:getValue(inds[j]) end
+        -- (vectorsum:getValue(index) written out: entry.hi + entry.lo)
+        local values = vectorsum.values
+        for j = 0, numNz - 1 do
+            local entry = values[inds[j]]
+            vals[j] = entry.hi + entry.lo
+        end
 
         vectorsum:clear()
     else
@@ -459,9 +496,15 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
         local skip = enforceSameBds and boundTypes[col] ~= kUnused
 
         if not skip then
-            -- get bounds
-            local lb = getLb(col)
-            local ub = getUb(col)
+            -- get bounds (getLb, getUb written out)
+            local lb, ub
+            if col < slackOffset then
+                lb = col_lower[col]
+                ub = col_upper[col]
+            else
+                lb = lprelaxation:slackLower(col - slackOffset, globaldom_)
+                ub = lprelaxation:slackUpper(col - slackOffset, globaldom_)
+            end
 
             -- variable should not be free
 
@@ -499,19 +542,34 @@ function HighsTransformedLp:transform(vals, upper, solval, inds, rhs, integersPo
     for j = 0, numNz - 1 do
         local col = inds[j]
 
-        local lb = getLb(col)
-        local ub = getUb(col)
+        -- (getLb, getUb written out)
+        local lb, ub
+        if col < slackOffset then
+            lb = col_lower[col]
+            ub = col_upper[col]
+        else
+            lb = lprelaxation:slackLower(col - slackOffset, globaldom_)
+            ub = lprelaxation:slackUpper(col - slackOffset, globaldom_)
+        end
 
         upper[j] = ub - lb
 
         local bt = boundTypes[col]
         if bt == kSimpleLb then
-            -- shift (lower bound)
-            thi, tlo = pairSubNum(thi, tlo, lb * vals[j])
+            -- shift (lower bound): tmpRhs -= lb * vals[j]
+            local a = -(lb * vals[j])
+            local x = a + thi
+            local z = x - a
+            tlo = tlo + ((a - (x - z)) + (thi - z))
+            thi = x
             solval[j] = lbDist[col]
         elseif bt == kSimpleUb then
-            -- complement (upper bound)
-            thi, tlo = pairSubNum(thi, tlo, ub * vals[j])
+            -- complement (upper bound): tmpRhs -= ub * vals[j]
+            local a = -(ub * vals[j])
+            local x = a + thi
+            local z = x - a
+            tlo = tlo + ((a - (x - z)) + (thi - z))
+            thi = x
             vals[j] = -vals[j]
             solval[j] = ubDist[col]
         elseif bt == kVariableLb then

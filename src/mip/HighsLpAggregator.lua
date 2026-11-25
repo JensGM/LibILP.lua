@@ -13,6 +13,8 @@ local type = type
 
 -- (std::numeric_limits<double>::min)(), as in HighsSparseVectorSum.lua
 local kDoubleMin = 2.2250738585072014e-308
+local math_abs = math.abs
+local stdmax = H.stdmax
 
 local HighsLpAggregator = {}
 HighsLpAggregator.__index = HighsLpAggregator
@@ -66,17 +68,44 @@ function HighsLpAggregator:getCurrentAggregation(inds, vals, negate)
     local droptol = lprelaxation:getMipSolver().options_mip_.small_matrix_value
     local domain = lprelaxation:getMipSolver().mipdata_:getDomain()
     local numCol = lprelaxation:numCols()
-    local termIsZero = H.termIsZero
     local vectorsum = self.vectorsum
-    vectorsum:cleanup(function(col, val)
-        -- only drop values for columns and not for slack variables of rows as the
-        -- former are the only ones which might be subject to numerical error. The
-        -- values for row slack variables are exact copies of the weights used
-        -- (assuming that separators only add each row once). Also all the
-        -- separators will only allow rows that do have meaningful coefficient
-        -- contributions with the used weight
-        return col < numCol and termIsZero(val, domain.col_lower_[col], domain.col_upper_[col], droptol)
-    end)
+    -- vectorsum.cleanup([&](HighsInt col, double val) {
+    --     return col < numCol && termIsZero(val, domain.col_lower_[col], domain.col_upper_[col], droptol); })
+    -- only drop values for columns and not for slack variables of rows as the
+    -- former are the only ones which might be subject to numerical error. The
+    -- values for row slack variables are exact copies of the weights used
+    -- (assuming that separators only add each row once). Also all the
+    -- separators will only allow rows that do have meaningful coefficient
+    -- contributions with the used weight
+    -- (HighsSparseVectorSum.cleanup, the lambda and H.termIsZero written out:
+    -- the same tests in the same order; the bounds are read only where
+    -- termIsZero would use them)
+    do
+        local values, nonzeroinds = vectorsum.values, vectorsum.nonzeroinds
+        local col_lower, col_upper = domain.col_lower_, domain.col_upper_
+        local numNz = nonzeroinds.n
+        for i = numNz - 1, 0, -1 do
+            local pos = nonzeroinds[i]
+            local entry = values[pos]
+            local val = entry.hi + entry.lo
+            local isZero = false
+            if pos < numCol then
+                local absVal = math_abs(val)
+                if absVal <= kDoubleMin then
+                    isZero = true
+                else
+                    isZero = absVal <= droptol and
+                        absVal * stdmax(math_abs(col_lower[pos]), math_abs(col_upper[pos])) <= droptol
+                end
+            end
+            if isZero then
+                entry.hi, entry.lo = 0.0, 0.0 -- values[pos] = 0.0
+                numNz = numNz - 1
+                nonzeroinds[numNz], nonzeroinds[i] = nonzeroinds[i], nonzeroinds[numNz]
+            end
+        end
+        nonzeroinds.n = numNz -- nonzeroinds.resize(numNz): a shrink
+    end
 
     -- inds = vectorsum.getNonzeros(): a copy into the caller's vector
     local nonzeros = vectorsum:getNonzeros()
@@ -85,10 +114,18 @@ function HighsLpAggregator:getCurrentAggregation(inds, vals, negate)
     inds.n = len
     H.vecResize(vals, len, 0.0)
 
+    -- (vectorsum:getValue(index) written out: entry.hi + entry.lo)
+    local values = vectorsum.values
     if negate then
-        for i = 0, len - 1 do vals[i] = -vectorsum:getValue(inds[i]) end
+        for i = 0, len - 1 do
+            local entry = values[inds[i]]
+            vals[i] = -(entry.hi + entry.lo)
+        end
     else
-        for i = 0, len - 1 do vals[i] = vectorsum:getValue(inds[i]) end
+        for i = 0, len - 1 do
+            local entry = values[inds[i]]
+            vals[i] = entry.hi + entry.lo
+        end
     end
 end
 

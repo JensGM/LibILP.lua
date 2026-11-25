@@ -644,11 +644,22 @@ function ConflictPoolPropagation:propagateConflict(conflict)
     local watchedLiterals_ = self.watchedLiterals_
     local w0 = 2 * conflict
 
-    local inactive = {}
+    -- HighsInt inactive[2]: the two locals inactive0, inactive1 (each read
+    -- only after it is set)
+    local inactive0, inactive1
     local numInactive = 0
+    local col_lower_, col_upper_ = domain.col_lower_, domain.col_upper_
     for i = start, end_ - 1 do
-        if not domain:isActive(entries[i]) then
-            inactive[numInactive] = i
+        -- domain:isActive(entries[i]), written out
+        local e = entries[i]
+        local active
+        if e.boundtype == kLower then
+            active = e.boundval <= col_lower_[e.column]
+        else
+            active = e.boundval >= col_upper_[e.column]
+        end
+        if not active then
+            if numInactive == 0 then inactive0 = i else inactive1 = i end
             numInactive = numInactive + 1
             if numInactive == 2 then break end
         end
@@ -663,22 +674,22 @@ function ConflictPoolPropagation:propagateConflict(conflict)
         domain.infeasible_pos = domain.domchgstack_.n
         conflictpool_:resetAge(conflict)
     elseif numInactive == 1 then
-        local domchg = domain:flip(entries[inactive[0]])
+        local domchg = domain:flip(entries[inactive0])
         if not domain:isActive(domchg) then
-            domain:changeBound(domain:flip(entries[inactive[0]]),
+            domain:changeBound(domain:flip(entries[inactive0]),
                 Reason.cut(domain.cutpoolpropagation.n + self.conflictpoolindex, conflict))
             conflictpool_:resetAge(conflict)
         end
     elseif numInactive == 2 then
-        if watchedLiterals_[w0].domchg:ne(entries[inactive[0]]) then
+        if watchedLiterals_[w0].domchg:ne(entries[inactive0]) then
             self:unlinkWatchedLiteral(2 * conflict)
-            watchedLiterals_[w0].domchg = entries[inactive[0]]:copy()
+            watchedLiterals_[w0].domchg = entries[inactive0]:copy()
             self:linkWatchedLiteral(2 * conflict)
         end
 
-        if watchedLiterals_[w0 + 1].domchg:ne(entries[inactive[1]]) then
+        if watchedLiterals_[w0 + 1].domchg:ne(entries[inactive1]) then
             self:unlinkWatchedLiteral(2 * conflict + 1)
-            watchedLiterals_[w0 + 1].domchg = entries[inactive[1]]:copy()
+            watchedLiterals_[w0 + 1].domchg = entries[inactive1]:copy()
             self:linkWatchedLiteral(2 * conflict + 1)
         end
 

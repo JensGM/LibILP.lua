@@ -636,8 +636,12 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
 
     mipsolver.mipdata_.debugSolution:checkCut(Rindex, Rvalue, Rlen, rhs)
 
+    -- sortBuffer.resize(Rlen), and sortBuffer[i] = std::make_pair(...): the
+    -- pair tables of earlier calls are reused (the buffer is private to the
+    -- pool and its pairs are only read in this function, every one written
+    -- before it is read); a position without one gets a new table
     local sortBuffer = self.sortBuffer
-    vecResize(sortBuffer, Rlen)
+    sortBuffer.n = Rlen
 
     -- compute 1/||a|| for the cut
     -- as it is only computed once
@@ -646,7 +650,12 @@ function HighsCutPool:addCut(mipsolver, Rindex, Rvalue, Rlen, rhs, integral, pro
     for i = 0, Rlen - 1 do
         norm = norm + Rvalue[i] * Rvalue[i]
         maxabscoef = stdmax(maxabscoef, math_abs(Rvalue[i]))
-        sortBuffer[i] = { first = Rindex[i], second = Rvalue[i] }
+        local pair = sortBuffer[i]
+        if pair then
+            pair.first, pair.second = Rindex[i], Rvalue[i]
+        else
+            sortBuffer[i] = { first = Rindex[i], second = Rvalue[i] }
+        end
     end
     -- pdqsort_branchless by the column index
     H.pdqsort_branchless(sortBuffer, 0, Rlen, sortBufferBefore)

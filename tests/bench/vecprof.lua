@@ -70,6 +70,40 @@ for line in io.lines(ROOT .. "LibILP.toc") do
                 end
             end
         end
+        if name == "util\\HighsHash" and os.getenv("VECPROF_MEMO") == "1" then
+            -- how often the pure hash functions see an argument again: calls and distinct arguments
+            local HH = H.HighsHashHelpers
+            local memo = {}
+            H.vecprofMemo = memo
+            local function counter(label, keyOf)
+                local s = { calls = 0, distinct = 0, seen = {} }
+                memo[#memo + 1] = { label, s }
+                return function(...)
+                    local k = keyOf(...)
+                    s.calls = s.calls + 1
+                    if k ~= nil and not s.seen[k] then s.seen[k] = true; s.distinct = s.distinct + 1 end
+                end
+            end
+            local function wrapCount(tbl, fname, label, keyOf)
+                local f = tbl[fname]
+                local c = counter(label, keyOf)
+                tbl[fname] = function(...) c(...); return f(...) end
+                return tbl[fname], f
+            end
+            local numKey = function(v) if type(v) == "number" then return v end end
+            local newHash, oldHash = wrapCount(HH, "hash", "hash (number keys, via HighsHashHelpers.hash)", numKey)
+            -- HighsHashTable keeps the file's local hash: put the counting one in each new table
+            local newTable = H.HighsHashTable.new
+            H.HighsHashTable.new = function(...)
+                local t = newTable(...)
+                if t.hash_ == oldHash then t.hash_ = newHash end
+                return t
+            end
+            wrapCount(HH, "sparse_combine", "sparse_combine (by index)", function(_, _, index) return index end)
+            wrapCount(HH, "sparse_inverse_combine", "sparse_inverse_combine (by index)", function(_, _, index) return index end)
+            wrapCount(HH, "sparse_combine32", "sparse_combine32 (by index)", function(_, index) return index end)
+            wrapCount(HH, "popcnt32", "popcnt32 (by value)", function(x) return x end)
+        end
         if name == "util\\HighsHashTree" and PROF then
             wrap(H.HighsHashTree, "new", never)
             if os.getenv("VECPROF_TREES") == "1" then -- every tree made, to count the ones left empty
@@ -111,6 +145,13 @@ local info = h:getInfo()
 print(("solve: %s, %.2f s cpu, nodes %s, lpiter %s, obj %.17g"):format(
     gcRun and "collector running" or ("%.1f MB allocated"):format(total / 1024), t,
     tostring(info.mip_node_count), tostring(info.simplex_iteration_count), info.objective_function_value))
+if H.vecprofMemo then
+    for _, row in ipairs(H.vecprofMemo) do
+        local s = row[2]
+        print(("%-52s calls %10d distinct %8d repeat %5.1f%%"):format(row[1], s.calls, s.distinct,
+            s.calls > 0 and 100 * (s.calls - s.distinct) / s.calls or 0))
+    end
+end
 if H.vecprofTrees then
     local made, empty = 0, 0
     for t in pairs(H.vecprofTrees) do

@@ -91,3 +91,17 @@ settings and the in-game benchmark's model (`bench`). main: planner_2
      | HighsRandom advance | 6 bxor + 6 floor to 6 bxor | 0 |
      | log2i (32-bit value) | up to 4 floor to 0 | 0 |
      | occupation test / set / count | 1 floor (+ popcnt) to 0 | 0 |
+
+   - Also: every other `floor` of a whole number in HighsHash (shr64,
+     shl64, multiply_modM31, addAndReduceM61, the sparse_combine family,
+     hash_words, HighsHashTable's start slot and fill limit), and
+     HighsRandom's draws call `advance` as a local function.
+8. **Hash of small integer keys and per-index powers kept.**
+   - What changed: `hash_int` and the power `sparse_combine` and
+     `sparse_inverse_combine` take for an index are kept once computed, in
+     plain arrays, for keys and indices 0 to 32767.
+   - Why it is equivalent: both are pure functions of the key or index.
+   - Repeat rates measured: 97.5 to 99.1 % of number-key hashes, 94.5 to
+     98.5 % of `sparse_combine` calls (planner_1, planner_2, bench).
+   - Extra check: the differential test, keys drawn at random so that the
+     memo is filled and read in random order.

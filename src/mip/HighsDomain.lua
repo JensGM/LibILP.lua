@@ -3830,11 +3830,14 @@ function HighsDomain:propagate()
                         local start = 2 * mipdata_.ARstart_[i]
                         local end_ = start + propRowNumChangedBounds_[k].first
                         local j = start
+                        -- Reason::modelRowUpper(i), one table for the row's changes (a Reason is
+                        -- never changed after it is made, so the stack holds the same values)
+                        local reason = Reason.modelRowUpper(i)
                         while j ~= end_ and not self.infeasible_ do
                             if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
                             -- self:changeBound(changedbounds[j], ...): the change is not read again here,
                             -- so it is handed over instead of copied
-                            changeBoundOwned(self, changedbounds[j], Reason.modelRowUpper(i))
+                            changeBoundOwned(self, changedbounds[j], reason)
                             j = j + 1
                         end
 
@@ -3844,9 +3847,10 @@ function HighsDomain:propagate()
                         local start = 2 * mipdata_.ARstart_[i] + propRowNumChangedBounds_[k].first
                         local end_ = start + propRowNumChangedBounds_[k].second
                         local j = start
+                        local reason = Reason.modelRowLower(i) -- (one for the row's changes, as above)
                         while j ~= end_ and not self.infeasible_ do
                             if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
-                            changeBoundOwned(self, changedbounds[j], Reason.modelRowLower(i)) -- (as above)
+                            changeBoundOwned(self, changedbounds[j], reason) -- (as above)
                             j = j + 1
                         end
 
@@ -3901,9 +3905,10 @@ function HighsDomain:propagate()
                             local start = cutpoolprop.cutpool:getMatrix():getRowStart(i)
                             local end_ = start + propRowNumChangedBounds_[k].first
                             local j = start
+                            local reason = Reason.cut(cutpool, i) -- (one for the cut's changes, as above)
                             while j ~= end_ and not self.infeasible_ do
                                 if (j - start) % 16 == 15 then H.tick() end -- (the port's yield point)
-                                changeBoundOwned(self, changedbounds[j], Reason.cut(cutpool, i)) -- (as above)
+                                changeBoundOwned(self, changedbounds[j], reason) -- (as above)
                                 j = j + 1
                             end
                         end

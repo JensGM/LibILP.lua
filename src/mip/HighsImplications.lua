@@ -1284,6 +1284,9 @@ function HighsImplications:applyImplications(domain, col, val)
     local feastol = domain:feastol()
     local mipsolver = domain.mipsolver
     local col_lower_, col_upper_ = domain.col_lower_, domain.col_upper_
+    -- Reason::cliqueTable(col, val), the same for every change below: one
+    -- table for them all (a Reason is never changed after it is made)
+    local reason = Reason.cliqueTable(col, val)
     local checkImplication = function(implcol, implic)
         visited = visited + 1
         if visited % 16 == 0 then H.tick() end -- (the port's yield point)
@@ -1296,12 +1299,12 @@ function HighsImplications:applyImplications(domain, col, val)
         -- such a tightening would not be applied due to min boundRange improvement.
         if (not isint and implic.lb > col_upper_[implcol] - feastol) or
             (isint and implic.lb > col_lower_[implcol] + feastol) then
-            domain:changeBound(HighsBoundType.kLower, implcol, implic.lb, Reason.cliqueTable(col, val))
+            domain:changeBound(HighsBoundType.kLower, implcol, implic.lb, reason)
             if domain.infeasible_ then return true end
         end
         if (not isint and implic.ub < col_lower_[implcol] + feastol) or
             (isint and implic.ub < col_upper_[implcol] - feastol) then
-            domain:changeBound(HighsBoundType.kUpper, implcol, implic.ub, Reason.cliqueTable(col, val))
+            domain:changeBound(HighsBoundType.kUpper, implcol, implic.ub, reason)
         end
         return domain.infeasible_
     end

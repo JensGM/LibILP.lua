@@ -2464,6 +2464,10 @@ function HighsCliqueTable:addImplications(domain, col, val)
     end
 
     local cliques, cliqueentries, colDeleted = self.cliques, self.cliqueentries, self.colDeleted
+    -- Reason::cliqueTable(col, val), the same for every change below: one
+    -- table for them all (a Reason is never changed after it is made, so the
+    -- domain change stack holds the same values)
+    local reason = Reason.cliqueTable(col, val)
     local doFixings = function(cliqueid)
         local start = cliques[cliqueid].start
         local end_ = cliques[cliqueid]["end"]
@@ -2473,12 +2477,12 @@ function HighsCliqueTable:addImplications(domain, col, val)
             if not (e.col == v.col or colDeleted[e.col]) then
                 if e.val == 1 then
                     if domain.col_upper_[e.col] ~= 0.0 then
-                        domain:changeBound(HighsBoundType.kUpper, e.col, 0.0, Reason.cliqueTable(col, val))
+                        domain:changeBound(HighsBoundType.kUpper, e.col, 0.0, reason)
                         if domain:infeasible() then return true end
                     end
                 else
                     if domain.col_lower_[e.col] ~= 1.0 then
-                        domain:changeBound(HighsBoundType.kLower, e.col, 1.0, Reason.cliqueTable(col, val))
+                        domain:changeBound(HighsBoundType.kLower, e.col, 1.0, reason)
                         if domain:infeasible() then return true end
                     end
                 end

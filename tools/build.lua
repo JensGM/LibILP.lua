@@ -15,6 +15,16 @@
 --                    no transformation, and its compiled form (string.dump,
 --                    with line numbers) must equal that of the source
 --
+-- The output is reproducible: the same source and options give the same
+-- bytes on every run and under LuaJIT and Lua 5.1 alike (no transformation
+-- depends on the order of pairs, the clock or table addresses; passes2.lua
+-- walks with opairs where order counts). `make` writes target/, the folder
+-- the game loads, with this tool; tools/reprocheck.sh builds twice with each
+-- interpreter and compares (run it after a change to build.lua or
+-- passes2.lua):
+--
+--   tools/reprocheck.sh                     (the passes `make` uses)
+--
 -- Transformations (names for --only/--skip):
 --   strip     comments and indentation are dropped; every token stays on
 --             its line, so line numbers in errors and profiles are those

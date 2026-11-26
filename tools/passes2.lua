@@ -148,6 +148,49 @@ end
 ---------------------------------------------------------------------------
 -- Helpers on the AST of tools/build.lua
 ---------------------------------------------------------------------------
+
+-- opairs(t): pairs in a fixed order. The order of pairs differs from run to
+-- run (tables used as keys hash by their address) and between LuaJIT and Lua
+-- 5.1 (strings hash differently), and every walk below that hands out names
+-- or makes decisions in the order it meets things must not depend on it, or
+-- the output would differ between builds of the same source. The keys come
+-- sorted: numbers (ascending), then strings, then booleans (false first),
+-- then tables by their `id` (declarations; another table key, or two
+-- declarations with one id, is an error). The keys are taken before the
+-- first step, so the loop may change t's values. Loops whose result cannot
+-- depend on the order (copies, counts, removals, unions of sets) keep pairs.
+local KEY_RANK = { number = 1, string = 2, boolean = 3, table = 4 }
+local function keyLess(a, b)
+    local ta, tb = type(a), type(b)
+    if ta ~= tb then
+        local ra, rb = KEY_RANK[ta], KEY_RANK[tb]
+        if not ra or not rb then error("opairs: a key of type " .. (ra and tb or ta)) end
+        return ra < rb
+    end
+    if ta == "number" or ta == "string" then return a < b end
+    if ta == "boolean" then return (not a) and b end
+    if ta == "table" then
+        local ia, ib = a.id, b.id
+        if type(ia) ~= "number" or type(ib) ~= "number" then error("opairs: a table key without an id") end
+        if ia == ib and a ~= b then error("opairs: two table keys with the id " .. ia) end
+        return ia < ib
+    end
+    error("opairs: a key of type " .. ta)
+end
+local function opairs(t)
+    local keys = {}
+    for k in pairs(t) do keys[#keys + 1] = k end
+    table.sort(keys, keyLess)
+    local i = 0
+    return function()
+        i = i + 1
+        local k = keys[i]
+        if k == nil then return nil end
+        return k, t[k]
+    end
+end
+P2.opairs = opairs
+
 local PURE_MATH = {}
 for w in ("abs ceil floor sqrt max min exp log log10 fmod pow sin cos tan atan atan2 frexp ldexp modf"):gmatch("%a+") do PURE_MATH[w] = true end
 local PURE_BIT = {}
@@ -805,14 +848,14 @@ local function ginlineFile(ast, ctx, report)
                     end
                     return
                 end
-                for key, v in pairs(node) do
+                for key, v in opairs(node) do
                     if key ~= "fs" then scanAny(v) end
                 end
             end
             -- nodes, and lists of nodes or of lists (blocks of an if)
             scanAny = function(v)
                 if type(v) ~= "table" or isDecl(v) then return end
-                if v.k then scan(v) else for key, x in pairs(v) do if key ~= "fs" then scanAny(x) end end end
+                if v.k then scan(v) else for key, x in opairs(v) do if key ~= "fs" then scanAny(x) end end end
             end
             for _, st in ipairs(fn.body) do scan(st) end
             -- error/assert positions would change; keep such bodies as calls
@@ -976,7 +1019,7 @@ local function ginlineFile(ast, ctx, report)
         end
         -- parameters and body
         local map = {}
-        for d in pairs(c.bodyDecls) do
+        for d in opairs(c.bodyDecls) do
             local nd = newDecl(fresh("i"), l)
             map[d] = nd
         end
@@ -1069,7 +1112,7 @@ local function ginlineFile(ast, ctx, report)
         -- nested functions in an expression
         if type(e) ~= "table" then return end
         if e.k == "Function" then funcWalk(e); return end
-        for key, v in pairs(e) do
+        for key, v in opairs(e) do
             if type(v) == "table" and key ~= "fs" and not isDecl(v) then exprFns(v, fn) end
         end
     end
@@ -1131,7 +1174,7 @@ local function ginlineFile(ast, ctx, report)
     end
 
     -- the captures: declared first in the file, set after each definition
-    for name, c in pairs(cands) do
+    for name, c in opairs(cands) do
         c.capture = newDecl("_p2c_" .. name, 1)
         while taken[c.capture.name] do c.capture.name = "_" .. c.capture.name end
         taken[c.capture.name] = true
@@ -1389,7 +1432,7 @@ local function analyseFn(fn)
         if not ok or type(node) ~= "table" or isDecl(node) then return end
         local k = node.k
         if k == nil then
-            for key, v in pairs(node) do if key ~= "fs" then scan(v) end end
+            for key, v in opairs(node) do if key ~= "fs" then scan(v) end end
             return
         end
         if k == "Function" or k == "Vararg" or k == "Raw" or k == "RawStat" or k == "LocalFunction" or k == "FunctionStat" then ok = false; return end
@@ -1410,7 +1453,7 @@ local function analyseFn(fn)
             end
             return
         end
-        for key, v in pairs(node) do if key ~= "fs" then scan(v) end end
+        for key, v in opairs(node) do if key ~= "fs" then scan(v) end end
     end
     -- decls first (a local used before its declaration in a nested block is
     -- still a body decl: the walk below sees declarations in order)
@@ -1666,10 +1709,11 @@ local function xinlineFile(ast, path, ctx, report)
         local hot = {}
         for _, c in ipairs(list) do
             local n = XI_PROFILE[c.path .. ":" .. tostring(c.fn.l)] or 0
-            if n >= XI_HOT then hot[#hot + 1] = { c = c, n = n } end
+            if n >= XI_HOT then hot[#hot + 1] = { c = c, n = n, i = #hot + 1 } end
         end
         if #hot == 0 then return nil end
-        table.sort(hot, function(a, b) return a.n > b.n end)
+        -- (equal counts keep the list's order: table.sort is not stable)
+        table.sort(hot, function(a, b) return a.n > b.n or (a.n == b.n and a.i < b.i) end)
         local out = {}
         for i, h in ipairs(hot) do if i <= XI_CHAIN then out[i] = h.c end end
         return out, form
@@ -2068,7 +2112,7 @@ local function xinlineFile(ast, path, ctx, report)
                         if n.name == "FF" then return copyTree(c.callee, l, {}) end
                     end
                     local out = {}
-                    for key, v in pairs(n) do
+                    for key, v in opairs(n) do
                         if key == "fs" then
                         elseif LINE_FIELDS[key] and type(v) == "number" then out[key] = l
                         elseif (key == "lines" or key == "elseifLines") and type(v) == "table" then
@@ -2084,7 +2128,7 @@ local function xinlineFile(ast, path, ctx, report)
                 return stats
             end
             local map = {}
-            for d in pairs(c.bodyDecls) do map[d] = newDecl(fresh("i"), l) end
+            for d in opairs(c.bodyDecls) do map[d] = newDecl(fresh("i"), l) end
             for from, to in pairs(maps[c]) do map[from] = to end
             local pNames = {}
             for _, p in ipairs(c.params) do pNames[#pNames + 1] = map[p] end
@@ -2236,7 +2280,7 @@ local function xinlineFile(ast, path, ctx, report)
     local function exprFns(e, fn)
         if type(e) ~= "table" then return end
         if e.k == "Function" then funcWalk(e); return end
-        for key, v in pairs(e) do
+        for key, v in opairs(e) do
             if type(v) == "table" and key ~= "fs" and not isDecl(v) then exprFns(v, fn) end
         end
     end

@@ -1197,6 +1197,7 @@ function HEkk:solve(force_phase2)
         if not HEkkPrimal then H.notPorted("HEkkPrimal") end
         local primal_solver = HEkkPrimal.new(self)
         call_status = primal_solver:solve(force_phase2)
+        primal_solver:releaseVectors() -- (port: the C++ frees them with the solver)
         return_status = H.interpretCallStatus(options_.log_options, call_status, return_status, "HEkkPrimal::solve")
     else
         -- Solve, depending on the particular strategy
@@ -1227,6 +1228,7 @@ function HEkk:solve(force_phase2)
         local dual_solver = HEkkDual.new(self)
         H.tick() -- (the port's yield point)
         call_status = dual_solver:solve(force_phase2)
+        dual_solver:releaseVectors() -- (port: the C++ frees them with the solver)
         return_status = H.interpretCallStatus(options_.log_options, call_status, return_status, "HEkkDual::solve")
 
         -- Dual simplex solver may set model_status to be
@@ -1238,6 +1240,7 @@ function HEkk:solve(force_phase2)
             if not HEkkPrimal then H.notPorted("HEkkPrimal") end
             local primal_solver = HEkkPrimal.new(self)
             call_status = primal_solver:solve()
+            primal_solver:releaseVectors() -- (port: the C++ frees them with the solver)
             return_status = H.interpretCallStatus(options_.log_options, call_status, return_status,
                 "HEkkPrimal::solve")
         end

@@ -106,6 +106,9 @@ local function newMFinish()
 end
 
 function HEkkDual.new(simplex)
+    -- (port) the seven HVectors are taken from a pool kept for the HEkk, renewed: each holds
+    -- what HVector.new() holds (util/HVector.lua); releaseVectors() gives them back after solve()
+    local pool = HVector.poolFor(simplex)
     local self = setmetatable({
         algorithm = SimplexAlgorithm.kDual,
 
@@ -158,14 +161,14 @@ function HEkkDual.new(simplex)
         solve_phase = 0,
         rebuild_reason = 0,
 
-        row_ep = HVector.new(),
-        row_ap = HVector.new(),
-        col_aq = HVector.new(),
-        col_BFRT = HVector.new(),
-        col_DSE = HVector.new(),
+        row_ep = HVector.fromPool(pool),
+        row_ap = HVector.fromPool(pool),
+        col_aq = HVector.fromPool(pool),
+        col_BFRT = HVector.fromPool(pool),
+        col_DSE = HVector.fromPool(pool),
 
-        dev_row_ep = HVector.new(),
-        dev_col_DSE = HVector.new(),
+        dev_row_ep = HVector.fromPool(pool),
+        dev_col_DSE = HVector.fromPool(pool),
 
         dualRow = H.HEkkDualRow.new(simplex),
 
@@ -226,6 +229,21 @@ function HEkkDual.new(simplex)
         self:initialiseInstanceParallel(simplex)
     end
     return self
+end
+
+-- (port, not in HiGHS) gives the seven HVectors of new() back to the pool of the HEkk, in the
+-- reverse order of taking, once solve() has returned; the solver must not be used after it.
+-- The C++ frees them with the solver.
+function HEkkDual:releaseVectors()
+    local pool = HVector.poolFor(self.ekk_instance_)
+    local toPool = HVector.toPool
+    toPool(pool, self.dev_col_DSE)
+    toPool(pool, self.dev_row_ep)
+    toPool(pool, self.col_DSE)
+    toPool(pool, self.col_BFRT)
+    toPool(pool, self.col_aq)
+    toPool(pool, self.row_ap)
+    toPool(pool, self.row_ep)
 end
 
 function HEkkDual:solve(pass_force_phase2)
@@ -476,6 +494,7 @@ function HEkkDual:solve(pass_force_phase2)
             if not HEkkPrimal then H.notPorted("HEkkPrimal") end
             local primal_solver = HEkkPrimal.new(ekk_instance_)
             local call_status = primal_solver:solve(true)
+            primal_solver:releaseVectors() -- (port: the C++ frees them with the solver)
             -- Restore any bound perturbation
             info.primal_simplex_bound_perturbation_multiplier = save_primal_simplex_bound_perturbation_multiplier
             return_status = H.interpretCallStatus(options.log_options, call_status, return_status, "HEkkPrimal::solve")

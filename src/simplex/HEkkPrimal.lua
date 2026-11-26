@@ -70,6 +70,9 @@ H.HEkkPrimal = HEkkPrimal
 
 -- HEkkPrimal(HEkk& simplex) : ekk_instance_(simplex) { initialiseInstance(); }
 function HEkkPrimal.new(simplex)
+    -- (port) the six HVectors of the solve buffer are taken from a pool kept for the HEkk,
+    -- renewed (see HEkkDual.new); releaseVectors() gives them back after solve()
+    local pool = HVector.poolFor(simplex)
     local self = setmetatable({
         -- References:
         ekk_instance_ = simplex,
@@ -125,12 +128,12 @@ function HEkkPrimal.new(simplex)
         max_changed_measure_column = 0,
         report_hyper_chuzc = false,
         -- Solve buffer
-        row_ep = HVector.new(),
-        row_ap = HVector.new(),
-        col_aq = HVector.new(),
-        col_basic_feasibility_change = HVector.new(),
-        row_basic_feasibility_change = HVector.new(),
-        col_steepest_edge = HVector.new(),
+        row_ep = HVector.fromPool(pool),
+        row_ap = HVector.fromPool(pool),
+        col_aq = HVector.fromPool(pool),
+        col_basic_feasibility_change = HVector.fromPool(pool),
+        row_basic_feasibility_change = HVector.fromPool(pool),
+        col_steepest_edge = HVector.fromPool(pool),
         random_ = HighsRandom.new(), -- Just for checking PSE weights
 
         max_max_local_primal_infeasibility_ = 0,
@@ -146,6 +149,20 @@ function HEkkPrimal.new(simplex)
     }, HEkkPrimal)
     self:initialiseInstance()
     return self
+end
+
+-- (port, not in HiGHS) gives the six HVectors of new() back to the pool of the HEkk, in the
+-- reverse order of taking, once solve() has returned; the solver must not be used after it.
+-- The C++ frees them with the solver.
+function HEkkPrimal:releaseVectors()
+    local pool = HVector.poolFor(self.ekk_instance_)
+    local toPool = HVector.toPool
+    toPool(pool, self.col_steepest_edge)
+    toPool(pool, self.row_basic_feasibility_change)
+    toPool(pool, self.col_basic_feasibility_change)
+    toPool(pool, self.col_aq)
+    toPool(pool, self.row_ap)
+    toPool(pool, self.row_ep)
 end
 
 function HEkkPrimal:solve(pass_force_phase2)
@@ -359,6 +376,7 @@ function HEkkPrimal:solve(pass_force_phase2)
         if not HEkkDual then H.notPorted("HEkkDual") end
         local dual_solver = HEkkDual.new(ekk_instance_)
         local call_status = dual_solver:solve(true)
+        dual_solver:releaseVectors() -- (port: the C++ frees them with the solver)
         -- Restore any bound perturbation
         info.dual_simplex_cost_perturbation_multiplier = save_dual_simplex_cost_perturbation_multiplier
         info.simplex_strategy = simplex_strategy

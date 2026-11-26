@@ -68,6 +68,21 @@ TestMipSolver identical on lua-5.1.
 15. **getBestVub/Vlb copy the best variable bound once**, with
     isVubBetter/isVlbBetter written out.
 
+Times (desktop, lua-5.1, CPU 13, planner's options, 3 rounds alternated,
+median; user seconds):
+
+| Model | Source main -> branch | Build main -> branch |
+|---|---|---|
+| planner_2 | 40.39 -> 38.41 (0.951) | 38.58 -> 36.55 (0.947) |
+| alchemy B | 94.17 -> 89.61 (0.952) | 90.57 -> 85.95 (0.949) |
+| bs-1, first 100 nodes | 855.5 -> 778.3 (0.910) | 798.1 -> 739.8 (0.927) |
+
+Per commit, planner_2 alone moves by less than the spread of a tree
+(about 0.5 s) except item 1 (source 40.39 -> 39.24). Allocation on
+planner_2 (collector stopped): 4050 MB -> 3688 MB per solve (items 1-13);
+HighsDomainChange objects 746k -> 428k, Reason 353k -> 57k, HighsCDouble
+10.7M -> 9.5M.
+
 Left as calls on purpose: `mipsolver:isColIntegral`, `rowLower`,
 `rowUpper`, `variableType`, `isColContinuous` (TestDomainOracle and
 TestCliqueCutOracle replace them on their stand-in solvers), and every

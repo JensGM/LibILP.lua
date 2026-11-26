@@ -494,19 +494,11 @@ function HighsImplications:getBestVub(col, lpSolution, bestUb, globaldom)
     local bestUbDist = kHighsInf
     local bestvubnodes = 0
     local col_value, col_dual = lpSolution.col_value, lpSolution.col_dual
-
-    local isVubBetter = function(ubDist, vubNodes, minVubVal, vubCol, vub)
-        if ubDist < bestUbDist - feastol then return true end
-        if vubNodes > bestvubnodes then return true end
-        if vubNodes < bestvubnodes then return false end
-        if minVubVal < minbestUb - feastol then return true end
-        if kUseDualsForBreakingTies then
-            if minVubVal > minbestUb + feastol then return false end
-            if col_dual[vubCol] / vub.coef - col_dual[bestVubFirst] / bestVubSecond.coef > feastol then return true end
-        end
-
-        return false
-    end
+    -- (the lambda isVubBetter, called at once, is written out below; the
+    -- best variable bound is held by reference while the loop runs and
+    -- copied once at the end: nothing in the loop changes a variable bound,
+    -- so the copy C++ makes at each improvement holds the same values)
+    local improved = false
 
     local scale = globaldom.col_upper_[col] - globaldom.col_lower_[col]
     if scale == kHighsInf then
@@ -544,17 +536,39 @@ function HighsImplications:getBestVub(col, lpSolution, bestUb, globaldom)
                 vubnodes = mipdata.nodequeue:numNodesUp(vubCol)
             end
 
-            if isVubBetter(ubDist, vubnodes, minvubval, vubCol, vub) then
+            -- isVubBetter(ubDist, vubnodes, minvubval, vubCol, vub)
+            local better
+            if ubDist < bestUbDist - feastol then
+                better = true
+            elseif vubnodes > bestvubnodes then
+                better = true
+            elseif vubnodes < bestvubnodes then
+                better = false
+            elseif minvubval < minbestUb - feastol then
+                better = true
+            else
+                better = false
+                if kUseDualsForBreakingTies then
+                    if minvubval > minbestUb + feastol then
+                        better = false
+                    elseif col_dual[vubCol] / vub.coef - col_dual[bestVubFirst] / bestVubSecond.coef > feastol then
+                        better = true
+                    end
+                end
+            end
+            if better then
                 bestUb = vubval
                 minbestUb = minvubval
-                -- std::make_pair(vubCol, vub): a copy of the variable bound
-                bestVubFirst, bestVubSecond = vubCol, vub:copy()
+                -- std::make_pair(vubCol, vub): copied once, at the end
+                bestVubFirst, bestVubSecond = vubCol, vub
+                improved = true
                 bestvubnodes = vubnodes
                 bestUbDist = ubDist
             end
         end
     end)
 
+    if improved then bestVubSecond = bestVubSecond:copy() end
     return bestVubFirst, bestVubSecond, bestUb
 end
 
@@ -567,21 +581,8 @@ function HighsImplications:getBestVlb(col, lpSolution, bestLb, globaldom)
     local bestLbDist = kHighsInf
     local bestvlbnodes = 0
     local col_value, col_dual = lpSolution.col_value, lpSolution.col_dual
-
-    local isVlbBetter = function(lbDist, vlbNodes, maxVlbVal, vlbCol, vlb)
-        if lbDist < bestLbDist - feastol then return true end
-        if vlbNodes > bestvlbnodes then return true end
-        if vlbNodes < bestvlbnodes then return false end
-        if maxVlbVal > maxbestlb + feastol then return true end
-        if kUseDualsForBreakingTies then
-            if maxVlbVal < maxbestlb - feastol then return false end
-            if col_dual[vlbCol] / vlb.coef - col_dual[bestVlbFirst] / bestVlbSecond.coef < -feastol then
-                return true
-            end
-        end
-
-        return false
-    end
+    -- (isVlbBetter written out and the best bound copied once, as in getBestVub)
+    local improved = false
 
     local scale = globaldom.col_upper_[col] - globaldom.col_lower_[col]
     if scale == kHighsInf then
@@ -614,16 +615,38 @@ function HighsImplications:getBestVlb(col, lpSolution, bestLb, globaldom)
                 vlbnodes = mipdata.nodequeue:numNodesDown(vlbCol)
             end
 
-            if isVlbBetter(lbDist, vlbnodes, maxvlbval, vlbCol, vlb) then
+            -- isVlbBetter(lbDist, vlbnodes, maxvlbval, vlbCol, vlb)
+            local better
+            if lbDist < bestLbDist - feastol then
+                better = true
+            elseif vlbnodes > bestvlbnodes then
+                better = true
+            elseif vlbnodes < bestvlbnodes then
+                better = false
+            elseif maxvlbval > maxbestlb + feastol then
+                better = true
+            else
+                better = false
+                if kUseDualsForBreakingTies then
+                    if maxvlbval < maxbestlb - feastol then
+                        better = false
+                    elseif col_dual[vlbCol] / vlb.coef - col_dual[bestVlbFirst] / bestVlbSecond.coef < -feastol then
+                        better = true
+                    end
+                end
+            end
+            if better then
                 bestLb = vlbval
                 maxbestlb = maxvlbval
-                bestVlbFirst, bestVlbSecond = vlbCol, vlb:copy()
+                bestVlbFirst, bestVlbSecond = vlbCol, vlb -- (copied once, at the end)
+                improved = true
                 bestvlbnodes = vlbnodes
                 bestLbDist = lbDist
             end
         end
     end)
 
+    if improved then bestVlbSecond = bestVlbSecond:copy() end
     return bestVlbFirst, bestVlbSecond, bestLb
 end
 
@@ -1277,26 +1300,36 @@ function HighsImplications:applyImplications(domain, col, val)
     local Reason = H.HighsDomain.Reason
     local kContinuous = H.HighsVarType.kContinuous
     local visited = 0 -- (passes since the last yield point)
+    -- domain is the HighsDomain whose changeBound calls this (its only
+    -- caller): its isFixed, infeasible, feastol and variableType are read as
+    -- their bodies, feastol() once (mipdata_.feastol, which nothing here
+    -- changes); variableType goes to mipsolver:variableType as it does
+    local feastol = domain:feastol()
+    local mipsolver = domain.mipsolver
+    local col_lower_, col_upper_ = domain.col_lower_, domain.col_upper_
+    -- Reason::cliqueTable(col, val), the same for every change below: one
+    -- table for them all (a Reason is never changed after it is made)
+    local reason = Reason.cliqueTable(col, val)
     local checkImplication = function(implcol, implic)
         visited = visited + 1
         if visited % 16 == 0 then H.tick() end -- (the port's yield point)
-        if domain:isFixed(implcol) then return false end
-        local isint = domain:variableType(implcol) ~= kContinuous
+        if col_lower_[implcol] == col_upper_[implcol] then return false end -- domain:isFixed(implcol)
+        local isint = mipsolver:variableType(implcol) ~= kContinuous
         -- Directly change bounds on all integer columns. Only change continuous
         -- columns that fix the column, as changing their domains risks
         -- suppressing further bound changes found in propagation, e.g.,
         -- change [0, 100] -> [0, 50], propagation could tighten to [0, 48], but
         -- such a tightening would not be applied due to min boundRange improvement.
-        if (not isint and implic.lb > domain.col_upper_[implcol] - domain:feastol()) or
-            (isint and implic.lb > domain.col_lower_[implcol] + domain:feastol()) then
-            domain:changeBound(HighsBoundType.kLower, implcol, implic.lb, Reason.cliqueTable(col, val))
-            if domain:infeasible() then return true end
+        if (not isint and implic.lb > col_upper_[implcol] - feastol) or
+            (isint and implic.lb > col_lower_[implcol] + feastol) then
+            domain:changeBound(HighsBoundType.kLower, implcol, implic.lb, reason)
+            if domain.infeasible_ then return true end
         end
-        if (not isint and implic.ub < domain.col_lower_[implcol] + domain:feastol()) or
-            (isint and implic.ub < domain.col_upper_[implcol] - domain:feastol()) then
-            domain:changeBound(HighsBoundType.kUpper, implcol, implic.ub, Reason.cliqueTable(col, val))
+        if (not isint and implic.ub < col_lower_[implcol] + feastol) or
+            (isint and implic.ub < col_upper_[implcol] - feastol) then
+            domain:changeBound(HighsBoundType.kUpper, implcol, implic.ub, reason)
         end
-        return domain:infeasible()
+        return domain.infeasible_
     end
 
     self.implications[2 * col + val]:for_each(checkImplication)

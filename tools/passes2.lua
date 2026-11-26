@@ -118,6 +118,8 @@ P2.METAMETHODS = {
     "src/util/HighsCDouble.lua: HighsCDouble.__mul = function(a, b)",
     "src/util/HighsCDouble.lua: HighsCDouble.__sub = function(a, b)",
     "src/util/HighsCDouble.lua: HighsCDouble.__unm = function(a) return setmetatable({ hi = -a.hi, lo = -a.lo }, HighsCDouble) end",
+    "src/util/HVector.lua: local poolByOwner = setmetatable({}, { __mode = \"k\" })",
+    "src/util/HVector.lua: local renewLength = setmetatable({}, { __mode = \"k\" })",
     "src/util/HighsSparseMatrix.lua: HighsSparseMatrix.__eq = HighsSparseMatrix.equal",
     "tests/conform.lua: __index = function(_, key)",
     "tests/conform.lua: __index = function(_, key) onRead(key) return nil end,",

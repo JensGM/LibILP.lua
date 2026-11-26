@@ -18,11 +18,15 @@
 local H = LibILP.highs
 
 local vec, vecResize, vecAssign, vecEqual = H.vec, H.vecResize, H.vecAssign, H.vecEqual
-local abs = math.abs
 
 -- lp_data/HConst.h (the fallbacks are HiGHS's values, for when that file is not loaded yet)
 local kHighsTiny = H.kHighsTiny or 1e-14
 local kHighsZero = H.kHighsZero or 1e-50
+-- Hand-tuned (tests/bench/tuning-factor.md): abs(x) < kHighsTiny is written
+-- x < kHighsTiny and x > kMinusHighsTiny, and abs(x) >= kHighsTiny is written
+-- x >= kHighsTiny or x <= kMinusHighsTiny: the same answer for every x (for a NaN both are
+-- false under IEEE comparisons and both true in the game's), without the call of math.abs.
+local kMinusHighsTiny = -kHighsTiny
 
 local HVector = {}
 HVector.__index = HVector
@@ -47,6 +51,75 @@ function HVector.new()
     }, HVector)
 end
 
+-- (port, not in HiGHS) Reusing an HVector where the C++ makes a new one.
+--
+-- A new HVector grows its six tables from empty when it is set up: about 8 x size + 6400
+-- entries, with the rehashes of every doubling. v:renew() puts a vector back into the state of
+-- HVector.new(), keeping its tables: every key but the twelve fields of new() is removed, the
+-- scalars get new()'s values, and each table's length n becomes 0. The entries a table still
+-- holds past n are recorded (in renewLength, keyed weakly by the table, so nothing is stored on
+-- the vector) and the next setup() removes those it does not write itself. setup() from n = 0
+-- writes entries 0 .. L - 1 of every table with the values it gives a new vector (vecResize
+-- fills from n, vecAssign fills all), so after renew() and setup(size) the vector holds what
+-- HVector.new() and setup(size) give, key for key. That holds as long as nothing writes a table
+-- past its n, which nothing in the port does; tests/bench/tuning-factor.md says how it was
+-- checked.
+--
+-- The vector must have no other owner: renew() changes the tables that anything holding them
+-- sees. HVector.fromPool(pool) takes a vector from a plain list (renewed) or makes a new one;
+-- HVector.toPool(pool, v) gives one back once its owner is done with it.
+local renewLength = setmetatable({}, { __mode = "k" })
+local vectorFields = { "index", "array", "cwork", "iwork", "packIndex", "packValue" }
+local newFields = {
+    size = true, count = true, index = true, array = true, synthetic_tick = true, cwork = true, iwork = true,
+    next = true, packFlag = true, packCount = true, packIndex = true, packValue = true,
+}
+
+function HVector:renew()
+    -- keys a new vector does not have (Lua allows clearing a field during the traversal)
+    for key in pairs(self) do
+        if not newFields[key] then self[key] = nil end
+    end
+    for f = 1, 6 do
+        local t = self[vectorFields[f]]
+        local n = t.n
+        local recorded = renewLength[t]
+        if recorded == nil or recorded < n then renewLength[t] = n end
+        t.n = 0
+    end
+    self.size = 0
+    self.count = 0
+    self.synthetic_tick = 0
+    self.next = nil
+    self.packFlag = false
+    self.packCount = 0
+end
+
+function HVector.fromPool(pool)
+    local n = #pool
+    if n == 0 then return HVector.new() end
+    local v = pool[n]
+    pool[n] = nil
+    v:renew()
+    return v
+end
+
+function HVector.toPool(pool, v)
+    pool[#pool + 1] = v
+end
+
+-- HVector.poolFor(owner): a pool kept for owner (an HEkk, say), weakly, so nothing is stored on
+-- the owner and the pool goes when the owner goes.
+local poolByOwner = setmetatable({}, { __mode = "k" })
+function HVector.poolFor(owner)
+    local pool = poolByOwner[owner]
+    if pool == nil then
+        pool = {}
+        poolByOwner[owner] = pool
+    end
+    return pool
+end
+
 -- Initialise an HVector instance
 function HVector:setup(size_)
     H.tick() -- (the port's yield point)
@@ -68,6 +141,18 @@ function HVector:setup(size_)
     self.packFlag = false
     self.synthetic_tick = 0
     self.next = nil
+
+    -- (port) after renew(): remove what the tables held past what setup() wrote
+    if renewLength[self.array] ~= nil then
+        for f = 1, 6 do
+            local t = self[vectorFields[f]]
+            local recorded = renewLength[t]
+            if recorded ~= nil then
+                for i = t.n, recorded - 1 do t[i] = nil end
+                renewLength[t] = nil
+            end
+        end
+    end
 end
 
 -- Clear an HVector instance
@@ -104,19 +189,21 @@ end
 -- Zero values in Vector.array that do not exceed kHighsTiny in
 -- magnitude, maintaining index if it is well defined
 function HVector:tight()
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loops)
     local totalCount = 0
     local array = self.array
     local count = self.count
     if count < 0 then
         for i = 0, array.n - 1 do
-            if abs(array[i]) < kHighsTiny then array[i] = 0 end
+            local value = array[i]
+            if value < kHighsTiny and value > kMinusHighsTiny then array[i] = 0 end
         end
     else
         local index = self.index
         for i = 0, count - 1 do
             local my_index = index[i]
             local value = array[my_index]
-            if abs(value) >= kHighsTiny then
+            if value >= kHighsTiny or value <= kMinusHighsTiny then
                 index[totalCount] = my_index
                 totalCount = totalCount + 1
             else
@@ -202,6 +289,7 @@ function HVector:saxpy(pivotX, pivot)
     local pivotCount = pivot.count
     local pivotIndex = pivot.index
     local pivotArray = pivot.array
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
 
     for k = 0, pivotCount - 1 do
         local iRow = pivotIndex[k]
@@ -211,7 +299,7 @@ function HVector:saxpy(pivotX, pivot)
             workIndex[workCount] = iRow
             workCount = workCount + 1
         end
-        workArray[iRow] = (abs(x1) < kHighsTiny) and kHighsZero or x1
+        workArray[iRow] = (x1 < kHighsTiny and x1 > kMinusHighsTiny) and kHighsZero or x1
     end
     self.count = workCount
 end

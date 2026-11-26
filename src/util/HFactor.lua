@@ -73,6 +73,11 @@ local stdmax, stdmin = H.stdmax, H.stdmin
 local kHighsInf = H.kHighsInf or math.huge
 local kHighsTiny = H.kHighsTiny or 1e-14
 local kHighsZero = H.kHighsZero or 1e-50
+-- Hand-tuned (tests/bench/tuning-factor.md): in the solves, abs(x) < kHighsTiny is written
+-- x < kHighsTiny and x > kMinusHighsTiny, and abs(x) > kHighsTiny is written
+-- x > kHighsTiny or x < kMinusHighsTiny: the same answer for every x (for a NaN both are false
+-- under IEEE comparisons and both true in the game's), without the call of math.abs.
+local kMinusHighsTiny = -kHighsTiny
 local kRunningAverageMultiplier = H.kRunningAverageMultiplier or 0.05
 local kHighsDebugLevelMin = H.kHighsDebugLevelMin or 0
 local kPivotIllegal = H.kPivotIllegal or -1
@@ -546,7 +551,7 @@ local function solveMatrixT(X_Start, x_end, y_start, y_end, t_index, t_value, t_
     end
 
     -- Scatter by Y
-    if abs(pivot_multiplier) > kHighsTiny then
+    if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
         local work_count = rhs_count
 
         pivot_multiplier = pivot_multiplier / t_pivot
@@ -558,7 +563,7 @@ local function solveMatrixT(X_Start, x_end, y_start, y_end, t_index, t_value, t_
                 rhs_index[work_count] = index
                 work_count = work_count + 1
             end
-            rhs_array[index] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+            rhs_array[index] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
 
         rhs_count = work_count
@@ -574,6 +579,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
     local rhs_count = rhs.count
     local rhs_index = rhs.index
     local rhs_array = rhs.array
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loops)
 
     -- Take count
 
@@ -638,7 +644,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
             list_mark[i] = false
             local pivotRow = h_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 local start = h_start[i]
@@ -659,7 +665,7 @@ local function solveHyper(h_size, h_lookup, h_pivot_index, h_pivot_value, h_star
             list_mark[i] = false
             local pivotRow = h_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 pivot_multiplier = pivot_multiplier / h_pivot_value[i]
                 rhs_array[pivotRow] = pivot_multiplier
                 rhs_index[rhs_count] = pivotRow
@@ -1231,12 +1237,17 @@ function HFactor:buildSimple()
                     local p1 = section == 0 and pivot_k or end_
                     for k = p0, p1 - 1 do
                         local iRow = b_index[k]
+                        -- (hand-tuned: the pushes written out)
                         if mr_count_before[iRow] > 0 then
-                            vecPush(l_index, iRow)
-                            vecPush(l_value, b_value[k] * pivot_multiplier)
+                            l_index[l_index.n] = iRow
+                            l_index.n = l_index.n + 1
+                            l_value[l_value.n] = b_value[k] * pivot_multiplier
+                            l_value.n = l_value.n + 1
                         else
-                            vecPush(u_index, iRow)
-                            vecPush(u_value, b_value[k])
+                            u_index[u_index.n] = iRow
+                            u_index.n = u_index.n + 1
+                            u_value[u_value.n] = b_value[k]
+                            u_value.n = u_value.n + 1
                         end
                         mr_count_before[iRow] = mr_count_before[iRow] - 1
                     end
@@ -1255,14 +1266,21 @@ function HFactor:buildSimple()
                 vecPush(pivot_type_, kPivotRowSingleton)
             elseif count == 1 then
                 -- 2.3 Deal with column singleton
+                -- (hand-tuned: the pushes written out)
+                local u_index_n, u_value_n = u_index.n, u_value.n
                 for k = start, pivot_k - 1 do
-                    vecPush(u_index, b_index[k])
-                    vecPush(u_value, b_value[k])
+                    u_index[u_index_n] = b_index[k]
+                    u_index_n = u_index_n + 1
+                    u_value[u_value_n] = b_value[k]
+                    u_value_n = u_value_n + 1
                 end
                 for k = pivot_k + 1, end_ - 1 do
-                    vecPush(u_index, b_index[k])
-                    vecPush(u_value, b_value[k])
+                    u_index[u_index_n] = b_index[k]
+                    u_index_n = u_index_n + 1
+                    u_value[u_value_n] = b_value[k]
+                    u_value_n = u_value_n + 1
                 end
+                u_index.n, u_value.n = u_index_n, u_value_n
 
                 local iRow = b_index[pivot_k]
                 mr_count_before[iRow] = 0
@@ -1334,18 +1352,34 @@ function HFactor:buildSimple()
         MCcountX = MCcountX + mc_space[iCol]
         vecResize(mc_index, MCcountX)
         vecResize(mc_value, MCcountX)
+        -- (Hand-tuned: colInsert, rowInsert and colStoreN written out in place, with the column's
+        -- start, space and counts held in locals while the loop runs.)
+        local col_start, col_space = mc_start[iCol], mc_space[iCol]
+        local count_a, count_n = mc_count_a[iCol], mc_count_n[iCol]
         for k = b_start[iCol], b_start[iCol + 1] - 1 do
             local iRow = b_index[k]
             local value = b_value[k]
             if mr_count_before[iRow] > 0 then
                 -- In the active part of the kernel
-                colInsert(self, iCol, iRow, value)
-                rowInsert(self, iCol, iRow)
+                -- colInsert(self, iCol, iRow, value)
+                local iput = col_start + count_a
+                count_a = count_a + 1
+                mc_index[iput] = iRow
+                mc_value[iput] = value
+                -- rowInsert(self, iCol, iRow)
+                local row_count = mr_count[iRow]
+                mr_count[iRow] = row_count + 1
+                mr_index[mr_start[iRow] + row_count] = iCol
             else
                 -- Above the active part of the kernel
-                colStoreN(self, iCol, iRow, value)
+                -- colStoreN(self, iCol, iRow, value)
+                count_n = count_n + 1
+                local iput = col_start + col_space - count_n
+                mc_index[iput] = iRow
+                mc_value[iput] = value
             end
         end
+        mc_count_a[iCol], mc_count_n[iCol] = count_a, count_n
         colFixMax(self, iCol)
         clinkAdd(self, iCol, mc_count_a[iCol])
     end
@@ -1371,8 +1405,8 @@ function HFactor:buildKernel()
     local mr_count_before, mr_index = self.mr_count_before, self.mr_index
     local mwz_column_index, mwz_column_mark, mwz_column_array =
         self.mwz_column_index, self.mwz_column_mark, self.mwz_column_array
-    local col_link_first, col_link_next = self.col_link_first, self.col_link_next
-    local row_link_first, row_link_next = self.row_link_first, self.row_link_next
+    local col_link_first, col_link_next, col_link_last = self.col_link_first, self.col_link_next, self.col_link_last
+    local row_link_first, row_link_next, row_link_last = self.row_link_first, self.row_link_next, self.row_link_last
     local l_start, l_index, l_value = self.l_start, self.l_index, self.l_value
     local u_pivot_index, u_pivot_value = self.u_pivot_index, self.u_pivot_value
     local u_start, u_index, u_value = self.u_start, self.u_index, self.u_value
@@ -1529,10 +1563,13 @@ function HFactor:buildKernel()
                 local j = col_link_first[count]
                 while j ~= -1 do
                     local min_pivot = mc_min_pivot[j]
+                    local minus_min_pivot = -min_pivot
                     local start = mc_start[j]
                     local end_ = start + mc_count_a[j]
                     for k = start, end_ - 1 do
-                        if abs(mc_value[k]) >= min_pivot then
+                        -- abs(mc_value[k]) >= min_pivot (hand-tuned: without the call of math.abs)
+                        local value = mc_value[k]
+                        if value >= min_pivot or value <= minus_min_pivot then
                             local i = mc_index[k]
                             local row_count = mr_count[i]
                             local merit_local = 1.0 * (count - 1) * (row_count - 1)
@@ -1652,6 +1689,11 @@ function HFactor:buildKernel()
             local start_A = mc_start[jColPivot]
             local end_A = start_A + mc_count_a[jColPivot]
             local mwz_column_count = 0
+            -- (Hand-tuned, here and down to 2.6: the pushes and the local helpers colDelete,
+            -- colStoreN, colInsert, colFixMax, rowDelete, rowInsert and the link updates are
+            -- written out in place, with the sizes of l_index, l_value, u_index and u_value held
+            -- in locals while their loops run.)
+            local l_index_n, l_value_n = l_index.n, l_value.n
             for k = start_A, end_A - 1 do
                 local iRow = mc_index[k]
                 local value = mc_value[k] / pivot_multiplier
@@ -1659,11 +1701,21 @@ function HFactor:buildKernel()
                 mwz_column_count = mwz_column_count + 1
                 mwz_column_array[iRow] = value
                 mwz_column_mark[iRow] = true
-                vecPush(l_index, iRow)
-                vecPush(l_value, value)
-                mr_count_before[iRow] = mr_count[iRow]
-                rowDelete(self, jColPivot, iRow)
+                l_index[l_index_n] = iRow
+                l_index_n = l_index_n + 1
+                l_value[l_value_n] = value
+                l_value_n = l_value_n + 1
+                local row_count = mr_count[iRow]
+                mr_count_before[iRow] = row_count
+                -- rowDelete(self, jColPivot, iRow)
+                local idel = mr_start[iRow]
+                row_count = row_count - 1
+                mr_count[iRow] = row_count
+                local imov = idel + row_count
+                while mr_index[idel] ~= jColPivot do idel = idel + 1 end
+                mr_index[idel] = mr_index[imov]
             end
+            l_index.n, l_value.n = l_index_n, l_value_n
             -- One active entry is lost for each entry in the pivotal column
             num_active_nz_ = num_active_nz_ - (end_A - start_A)
             vecPush(l_start, l_index.n)
@@ -1672,10 +1724,14 @@ function HFactor:buildKernel()
             -- 2.3. Store non active pivot column to U
             local end_N = start_A + mc_space[jColPivot]
             local start_N = end_N - mc_count_n[jColPivot]
+            local u_index_n, u_value_n = u_index.n, u_value.n
             for i = start_N, end_N - 1 do
-                vecPush(u_index, mc_index[i])
-                vecPush(u_value, mc_value[i])
+                u_index[u_index_n] = mc_index[i]
+                u_index_n = u_index_n + 1
+                u_value[u_value_n] = mc_value[i]
+                u_value_n = u_value_n + 1
             end
+            u_index.n, u_value.n = u_index_n, u_value_n
             vecPush(u_pivot_index, iRowPivot)
             vecPush(u_pivot_value, pivot_multiplier)
             vecPush(u_start, u_index.n)
@@ -1690,8 +1746,26 @@ function HFactor:buildKernel()
                 local my_count = mc_count_a[iCol]
                 local my_start = mc_start[iCol]
                 local my_end = my_start + my_count - 1
-                local my_pivot = colDelete(self, iCol, iRowPivot)
-                colStoreN(self, iCol, iRowPivot, my_pivot)
+                -- local my_pivot = colDelete(self, iCol, iRowPivot)
+                local my_pivot
+                do
+                    local idel = my_start
+                    local count_a = my_count - 1
+                    mc_count_a[iCol] = count_a
+                    local imov = idel + count_a
+                    while mc_index[idel] ~= iRowPivot do idel = idel + 1 end
+                    my_pivot = mc_value[idel]
+                    mc_index[idel] = mc_index[imov]
+                    mc_value[idel] = mc_value[imov]
+                end
+                -- colStoreN(self, iCol, iRowPivot, my_pivot)
+                do
+                    local count_n = mc_count_n[iCol] + 1
+                    mc_count_n[iCol] = count_n
+                    local iput = my_start + mc_space[iCol] - count_n
+                    mc_index[iput] = iRowPivot
+                    mc_value[iput] = my_pivot
+                end
                 -- One active entry is lost for each entry in the pivotal row
                 num_active_nz_ = num_active_nz_ - 1
 
@@ -1705,7 +1779,7 @@ function HFactor:buildKernel()
                         mwz_column_mark[iRow] = false
                         nFillin = nFillin - 1
                         value = value - my_pivot * mwz_column_array[iRow]
-                        if abs(value) < kHighsTiny then
+                        if value < kHighsTiny and value > kMinusHighsTiny then
                             value = 0
                             nCancel = nCancel + 1
                         end
@@ -1726,7 +1800,14 @@ function HFactor:buildKernel()
                             mc_value[new_end] = mc_value[my_k]
                             new_end = new_end + 1
                         else
-                            rowDelete(self, iCol, mc_index[my_k])
+                            -- rowDelete(self, iCol, mc_index[my_k])
+                            local iRow = mc_index[my_k]
+                            local idel = mr_start[iRow]
+                            local row_count = mr_count[iRow] - 1
+                            mr_count[iRow] = row_count
+                            local imov = idel + row_count
+                            while mr_index[idel] ~= iCol do idel = idel + 1 end
+                            mr_index[idel] = mr_index[imov]
                         end
                     end
                     mc_count_a[iCol] = new_end - my_start
@@ -1758,23 +1839,31 @@ function HFactor:buildKernel()
                     end
 
                     -- 2.4.4.2 Fill into column copy
+                    local col_start = mc_start[iCol]
+                    local col_count = mc_count_a[iCol]
                     for i = 0, mwz_column_count - 1 do
                         local iRow = mwz_column_index[i]
                         if mwz_column_mark[iRow] then
-                            colInsert(self, iCol, iRow, -my_pivot * mwz_column_array[iRow])
+                            -- colInsert(self, iCol, iRow, -my_pivot * mwz_column_array[iRow])
+                            local iput = col_start + col_count
+                            col_count = col_count + 1
+                            mc_index[iput] = iRow
+                            mc_value[iput] = -my_pivot * mwz_column_array[iRow]
                             -- One active entry is gained for each instance of fill-in
                             num_active_nz_ = num_active_nz_ + 1
                         end
                     end
+                    mc_count_a[iCol] = col_count
 
                     -- 2.4.4.3 Fill into the row copy
                     for i = 0, mwz_column_count - 1 do
                         local iRow = mwz_column_index[i]
                         if mwz_column_mark[iRow] then
                             -- Expand row space
-                            if mr_count[iRow] == mr_space[iRow] then
+                            local row_count = mr_count[iRow]
+                            if row_count == mr_space[iRow] then
                                 local p1 = mr_start[iRow]
-                                local p2 = p1 + mr_count[iRow]
+                                local p2 = p1 + row_count
                                 local p3 = mr_index.n
                                 mr_start[iRow] = p3
                                 mr_space[iRow] = mr_space[iRow] * 2
@@ -1783,7 +1872,9 @@ function HFactor:buildKernel()
                                     mr_index[p3 + k] = mr_index[p1 + k]
                                 end
                             end
-                            rowInsert(self, iCol, iRow)
+                            -- rowInsert(self, iCol, iRow)
+                            mr_index[mr_start[iRow] + row_count] = iCol
+                            mr_count[iRow] = row_count + 1
                         end
                     end
                 end
@@ -1794,10 +1885,33 @@ function HFactor:buildKernel()
                 end
 
                 -- 2.4.6. Fix max value and link list
-                colFixMax(self, iCol)
-                if my_count ~= mc_count_a[iCol] then
-                    clinkDel(self, iCol)
-                    clinkAdd(self, iCol, mc_count_a[iCol])
+                local new_count = mc_count_a[iCol]
+                -- colFixMax(self, iCol)
+                do
+                    local max_value = 0
+                    local start = mc_start[iCol]
+                    for k = start, start + new_count - 1 do
+                        local value = abs(mc_value[k])
+                        if max_value < value then max_value = value end
+                    end
+                    mc_min_pivot[iCol] = stdmax(max_value * self.pivot_threshold, self.pivot_tolerance)
+                end
+                if my_count ~= new_count then
+                    -- clinkDel(self, iCol)
+                    local xlast = col_link_last[iCol]
+                    local xnext = col_link_next[iCol]
+                    if xlast >= 0 then
+                        col_link_next[xlast] = xnext
+                    else
+                        col_link_first[-xlast - 2] = xnext
+                    end
+                    if xnext >= 0 then col_link_last[xnext] = xlast end
+                    -- clinkAdd(self, iCol, new_count)
+                    local mover = col_link_first[new_count]
+                    col_link_last[iCol] = -2 - new_count
+                    col_link_next[iCol] = mover
+                    col_link_first[new_count] = iCol
+                    if mover >= 0 then col_link_last[mover] = iCol end
                 end
             end
 
@@ -1809,9 +1923,23 @@ function HFactor:buildKernel()
             -- 2.6. Correct row links for the remain active part
             for i = start_A, end_A - 1 do
                 local iRow = mc_index[i]
-                if mr_count_before[iRow] ~= mr_count[iRow] then
-                    rlinkDel(self, iRow)
-                    rlinkAdd(self, iRow, mr_count[iRow])
+                local row_count = mr_count[iRow]
+                if mr_count_before[iRow] ~= row_count then
+                    -- rlinkDel(self, iRow)
+                    local xlast = row_link_last[iRow]
+                    local xnext = row_link_next[iRow]
+                    if xlast >= 0 then
+                        row_link_next[xlast] = xnext
+                    else
+                        row_link_first[-xlast - 2] = xnext
+                    end
+                    if xnext >= 0 then row_link_last[xnext] = xlast end
+                    -- rlinkAdd(self, iRow, row_count)
+                    local mover = row_link_first[row_count]
+                    row_link_last[iRow] = -2 - row_count
+                    row_link_next[iRow] = mover
+                    row_link_first[row_count] = iRow
+                    if mover >= 0 then row_link_last[mover] = iRow end
                 end
             end
         end
@@ -2131,13 +2259,14 @@ function HFactor:ftranL(rhs, expected_density, factor_timer_clock_pointer)
         local l_start = self.l_start
         local l_index = self.l_index
         local l_value = self.l_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
         for i = 0, num_row - 1 do
             local pivotRow = l_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 local start = l_start[i]
@@ -2173,13 +2302,14 @@ function HFactor:btranL(rhs, expected_density, factor_timer_clock_pointer)
         local lr_start = self.lr_start
         local lr_index = self.lr_index
         local lr_value = self.lr_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
         for i = num_row - 1, 0, -1 do
             local pivotRow = l_pivot_index[i]
             local pivot_multiplier = rhs_array[pivotRow]
-            if abs(pivot_multiplier) > kHighsTiny then
+            if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                 rhs_index[rhs_count] = pivotRow
                 rhs_count = rhs_count + 1
                 rhs_array[pivotRow] = pivot_multiplier
@@ -2240,6 +2370,7 @@ function HFactor:ftranU(rhs, expected_density, factor_timer_clock_pointer)
         local u_end = self.u_last_p
         local u_index = self.u_index
         local u_value = self.u_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
@@ -2250,7 +2381,7 @@ function HFactor:ftranU(rhs, expected_density, factor_timer_clock_pointer)
             if pivotRow ~= -1 then
                 -- Normal part
                 local pivot_multiplier = rhs_array[pivotRow]
-                if abs(pivot_multiplier) > kHighsTiny then
+                if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                     pivot_multiplier = pivot_multiplier / u_pivot_value[i_logic]
                     rhs_index[rhs_count] = pivotRow
                     rhs_count = rhs_count + 1
@@ -2308,6 +2439,7 @@ function HFactor:btranU(rhs, expected_density, factor_timer_clock_pointer)
         local ur_end = self.ur_lastp
         local ur_index = self.ur_index
         local ur_value = self.ur_value
+        local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
         -- Local accumulation of RHS count
         local rhs_count = 0
         -- Transform
@@ -2318,7 +2450,7 @@ function HFactor:btranU(rhs, expected_density, factor_timer_clock_pointer)
             if pivotRow ~= -1 then
                 -- Normal part
                 local pivot_multiplier = rhs_array[pivotRow]
-                if abs(pivot_multiplier) > kHighsTiny then
+                if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
                     pivot_multiplier = pivot_multiplier / u_pivot_value[i_logic]
                     rhs_index[rhs_count] = pivotRow
                     rhs_count = rhs_count + 1
@@ -2371,6 +2503,7 @@ function HFactor:ftranFT(vector)
     local pf_start = self.pf_start
     local pf_index = self.pf_index
     local pf_value = self.pf_value
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     for i = 0, pf_pivot_count - 1 do
         local iRow = pf_pivot_index[i]
         local value0 = rhs_array[iRow]
@@ -2386,7 +2519,7 @@ function HFactor:ftranFT(vector)
                 rhs_index[rhs_count] = iRow
                 rhs_count = rhs_count + 1
             end
-            rhs_array[iRow] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+            rhs_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
         end
     end
     -- Save count back
@@ -2408,6 +2541,7 @@ function HFactor:btranFT(vector)
     local pf_start = self.pf_start
     local pf_index = self.pf_index
     local pf_value = self.pf_value
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     -- Apply row ETA backward
     local rhs_synthetic_tick = 0
     for i = pf_pivot_count - 1, 0, -1 do
@@ -2425,7 +2559,7 @@ function HFactor:btranFT(vector)
                     rhs_index[rhs_count] = iRow
                     rhs_count = rhs_count + 1
                 end
-                rhs_array[iRow] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+                rhs_array[iRow] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
             end
         end
     end
@@ -2448,11 +2582,12 @@ function HFactor:ftranPF(vector)
     local rhs_index = vector.index
     local rhs_array = vector.array
 
+    local kHighsTiny, kMinusHighsTiny = kHighsTiny, kMinusHighsTiny -- (hand-tuned: locals in the loop)
     -- Forwardly
     for i = 0, pf_pivot_count - 1 do
         local pivotRow = pf_pivot_index[i]
         local pivot_multiplier = rhs_array[pivotRow]
-        if abs(pivot_multiplier) > kHighsTiny then
+        if pivot_multiplier > kHighsTiny or pivot_multiplier < kMinusHighsTiny then
             pivot_multiplier = pivot_multiplier / pf_pivot_value[i]
             rhs_array[pivotRow] = pivot_multiplier
             for k = pf_start[i], pf_start[i + 1] - 1 do
@@ -2463,7 +2598,7 @@ function HFactor:ftranPF(vector)
                     rhs_index[rhs_count] = index
                     rhs_count = rhs_count + 1
                 end
-                rhs_array[index] = (abs(value1) < kHighsTiny) and kHighsZero or value1
+                rhs_array[index] = (value1 < kHighsTiny and value1 > kMinusHighsTiny) and kHighsZero or value1
             end
         end
     end
@@ -2499,7 +2634,8 @@ function HFactor:btranPF(vector)
             rhs_index[rhs_count] = pivotRow
             rhs_count = rhs_count + 1
         end
-        rhs_array[pivotRow] = (abs(pivot_multiplier) < kHighsTiny) and 1e-100 or pivot_multiplier
+        rhs_array[pivotRow] = (pivot_multiplier < kHighsTiny and pivot_multiplier > kMinusHighsTiny) and 1e-100 or
+            pivot_multiplier
     end
 
     -- Save count
@@ -2912,12 +3048,18 @@ function HFactor:updateFT(aq, ep, iRow)
     -- Store column to U
     vecPush(u_start, u_index.n)
     local packIndex, packValue = aq.packIndex, aq.packValue
+    -- (hand-tuned: the pushes written out, here and for the R matrix below)
+    local u_index_n, u_value_n = u_index.n, u_value.n
     for i = 0, aq.packCount - 1 do
-        if packIndex[i] ~= iRow then
-            vecPush(u_index, packIndex[i])
-            vecPush(u_value, packValue[i])
+        local index = packIndex[i]
+        if index ~= iRow then
+            u_index[u_index_n] = index
+            u_index_n = u_index_n + 1
+            u_value[u_value_n] = packValue[i]
+            u_value_n = u_value_n + 1
         end
     end
+    u_index.n, u_value.n = u_index_n, u_value_n
     vecPush(u_last_p, u_index.n)
     local u_startX = u_start[u_start.n - 1]
     local u_endX = u_last_p[u_last_p.n - 1]
@@ -2974,12 +3116,17 @@ function HFactor:updateFT(aq, ep, iRow)
 
     -- Store row_ep as R matrix
     packIndex, packValue = ep.packIndex, ep.packValue
+    local pf_index_n, pf_value_n = pf_index.n, pf_value.n
     for i = 0, ep.packCount - 1 do
-        if packIndex[i] ~= iRow then
-            vecPush(pf_index, packIndex[i])
-            vecPush(pf_value, -packValue[i] * pivot)
+        local index = packIndex[i]
+        if index ~= iRow then
+            pf_index[pf_index_n] = index
+            pf_index_n = pf_index_n + 1
+            pf_value[pf_value_n] = -packValue[i] * pivot
+            pf_value_n = pf_value_n + 1
         end
     end
+    pf_index.n, pf_value.n = pf_index_n, pf_value_n
     self.u_total_x = self.u_total_x + pf_index.n - pf_start[pf_start.n - 1]
 
     -- Store R matrix pivot

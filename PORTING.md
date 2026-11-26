@@ -608,6 +608,386 @@ source.
      | planner_2 | 104.4 s to 56.3 s | 81.3 s to 53.9 s |
      | planner_1 | 11.6 s to 4.7 s | 7.8 s to 4.4 s |
 
+Tunings 8 to 33 come from the engine round of 2026-11-25, made on the
+branches opt/simplex, opt/search, opt/presolve, opt/cuts, opt/alloc,
+opt/factor and opt/build, each from main at `5dc0a55` (opt/simplex from
+`37fcce4`, the same `src/`), and merged on opt/all. Each branch's notes,
+with its own proofs and times, are in `tests/bench/tuning-<name>.md`.
+Each was proven on its branch, and the merge was proven again against
+main, after the first five branches, after opt/alloc, after opt/factor
+and after each change made on opt/all itself:
+
+- **Traces:** byte-identical, from the source and from the build output,
+  on planner_1, planner_2, lot_small_s1, knap_small_s1, 25fv47 and bell5;
+  under the planner's options (`presolve` off, `presolve_mode` 2, no
+  feasibility jump, no restart, gaps 0) on planner_1, planner_2, bell5,
+  both alchemy models and bs-1 to 30 and to 200 nodes; and Bench.lua's
+  MIP (`/libilp bench`), except for its `primal_dual_integral`, which is
+  computed from the clock and differs from one run of main to the next.
+- **Suite:** every case line of `tests/ported.lua` identical (474 of
+  HiGHS's cases, 482 of the port's, the 6 known TestPackage4a failures),
+  from the source and from the build output.
+- **Conformance:** `tests/conform.lua` under lua-5.1 clean.
+- **Lua 5.1:** the long test files of the areas (TestHighsHash,
+  TestPackage5a, TestMipSolver, TestPackage1, TestPackage2, TestSymmetry,
+  TestSymmetryOracle, TestCliqueCutOracle, TestDomainOracle,
+  TestHighsGFkSolve, TestPresolve, TestPresolveRules,
+  TestPresolveUtilCheck, TestPostsolveOracle, TestICrash,
+  TestNodeQueueOracle; and for the factor and the simplex TestFactor,
+  TestFactorDirect, TestFactorHighsCheck, TestBasisSolves, TestEkk,
+  TestDualOracle, TestPrimalOracle, TestHighsSparseMatrix, TestLpSolvers,
+  TestSpecialLps, TestRays, TestRanging, TestAlienBasis, TestBasis,
+  TestLpModification) on `/usr/bin/lua-5.1`: 546 case lines, identical.
+- **Build:** `tools/build.lua --report` runs every pass, passes2 included;
+  the build variants `xicp` and `xic20` (tunings 30 to 33) give the same
+  traces and case lines.
+
+Times of tunings 8 to 33 are each branch's, on lua-5.1 (under the
+planner's options where a planner model is named), as a share of main's
+time.
+
+8. **HighsLpAggregator.addRow: the vector sum's add written out.**
+   - What changed: the loop that adds `weight * vals[i]` runs the double
+     overload of `HighsSparseVectorSum.add` in place: HighsCDouble's `+=`
+     (the body of `pairAddNum`) and `operator=(double)` on the entry's two
+     fields, and the push of a new nonzero index. A weight that is not a
+     number still goes through the method.
+   - Why it is equivalent: the same operations in the same order on the
+     same entry. The entry's fields are written once per step instead of
+     twice, and nothing reads them in between. `add` is not virtual in
+     HiGHS, and no test replaces it.
+   - Time: alchemy B 0.968; planner_2 0.976.
+9. **HEkk: scratch vectors of computePrimal, computeDual and
+   factorSolveError kept between calls.**
+   - What changed: the C++ makes local vectors on every call
+     (`primal_col`; `dual_col` and `dual_row`; `btran_rhs`, `ftran_rhs`
+     and three `std::vector`s of `factorSolveError`). Each call site now
+     keeps its vector in a table keyed weakly by the HEkk and sets it up
+     again: `setup()` is still called, and index, packIndex and
+     packValue, which `setup()` only resizes, are zeroed as a new
+     vector's are. A `vecNew(n, fill)` becomes `vecAssign` on the kept
+     table; a different size gets a new vector.
+   - Why it is equivalent: the vector handed out holds what a new one
+     holds, key for key, and it never leaves the function that uses it,
+     so no value, order or aliasing changes.
+   - Extra check: a copy of the tree that compared every reused vector,
+     key for key and with its metatable, against a new one ran all the
+     traces and the suite without a difference.
+   - Build step: the weak table's `__mode` line is in passes2's audited
+     list of metamethod lines (`P2.METAMETHODS`), as Interface.lua's
+     `jobOf` is: its text matches `__mod`, and without the entry passes2
+     switched itself off on the merged source.
+   - Allocation (collector stopped): planner_2 0.897, alchemy B 0.838.
+     Time within noise offline; the gain is in the game, where a table
+     costs 173 ns and the collector walks the heap.
+10. **findLurkingBounds uses the order of the stored lurking bounds.**
+    - What changed (`HighsRedcostFixing.addRootRedcost`): the "useful"
+      scan from `pos` to the end of the map is the test of the entry at
+      `pos`; the dominated entries before the new one are found by
+      walking back from it and erased with one `mm_erase_range`; the
+      binary searches compute `floor((hi - lo) / 2)` as
+      `(d - d % 2) / 2`.
+    - Why it is equivalent: in every map `direction * second` increases
+      strictly from one entry to the next (shown from every place that
+      writes the maps), so the C++ scan has the answer of its first entry
+      and the entries it erases are the last ones before the new one.
+      `d` is a whole number.
+    - Extra check: every `addRootRedcost` call of eight solves was
+      repeated by the original function on a copy of the maps, and the
+      maps compared entry by entry (773 calls): no difference.
+    - Time of `addRootRedcost`: bell5 0.41 (2.4 % of its solve),
+      planner_2 0.89, alchemy B 0.85.
+11. **Symmetry hashes: the factor of a cell computed once.**
+    - What changed: `initializeHashValues` and `updateCellMembership`
+      compute `modexp_M61(c[cell & 63] & M61, (cell >> 6) + 1)` once per
+      vertex instead of once per edge, and run the rest of
+      `sparse_combine` per edge in its order. On opt/all the file's own
+      copy of the two parts is replaced by HighsHash's exports of them
+      (tunings 23 and 25): `sparse_power(cell)` and
+      `sparse_combine_power(h, l, thi, tlo, 0, value)`.
+    - Why it is equivalent: exact integer arithmetic on the same inputs.
+      A differential test of 60,280 (hash, cell, value) triples against
+      `sparse_combine` found no difference; on the merged tree, before the
+      copy was replaced, the copy against `sparse_combine` and against the
+      two exports: 6 million checks (lua-5.1 and LuaJIT; hashes below M61
+      and over 64 bits, chained, cells inside and outside the memo's
+      range), no difference.
+    - Time on planner_1: 0.75 (symmetry detection was a third of that
+      solve).
+12. **HighsLinearSumBounds: the handlers written out.**
+    - What changed: `add`, `remove`, `updatedVarUpper/Lower` and
+      `updatedImplVar*` call one in-place `updateAt` per handler;
+      `getImplVarUpper/Lower` and their `std::min`/`std::max` are written
+      out (NaN tests through the game-safe form of `H.isnan`);
+      `updatePair` has its pair operations written out.
+      `std::abs(bound) != kHighsInf` is two comparisons with the
+      infinities: the same answer for every number, NaN included, in the
+      game and under IEEE comparisons.
+    - Why it is equivalent: the same operations in the same order. A
+      differential test of 900,000 random operations (infinities, NaN,
+      signed zeros, huge values) compared every sum, count and return
+      value bit for bit: no difference.
+    - Build step: `update` loses its type annotations (its replacement
+      takes the sum's vectors), so the report counts one annotated
+      function fewer, and the handlers' calls, now written out, are no
+      longer counted by inlinefn and devirt (7 and 8 fewer).
+    - Time on planner_1 (default options): 4.74 s to 4.59 s.
+13. **highs_splay: the header links held in locals.**
+    - What changed: the top-down splay's `Nleft`, `Nright` and its two
+      pointers are locals (the node whose link they point to, -1 for the
+      header), so no table is made per splay.
+    - Why it is equivalent: the same writes in the same order. A
+      differential test of 1.2 million link, unlink and splay operations
+      compared both link arrays and the root after every step.
+    - Time on planner_1 (default options): 4.59 s to 4.54 s.
+14. **Presolve's per-call lambdas made once.**
+    - What changed: `checkImpliedBound` (of `updateColImpliedBounds` and
+      `updateRowDualImpliedBounds`), the checks of `rowPresolve` and
+      `modifyImpliedRowDualBound` of `colPresolve` are file-level
+      functions that take what they captured as arguments.
+    - Why it is equivalent: the captured locals are never assigned after
+      the lambda is made; the bodies are unchanged.
+    - Closures per planner_1 solve: 216,883 to 73,922. Time on planner_1
+      (default options): 4.35 s to 4.29 s.
+    - Tunings 11 to 14 together: planner_1 0.76 (build output 0.74),
+      planner_2 0.98.
+15. **The aggregation's cleanup and row_ap's add written out.**
+    - What changed: `getCurrentAggregation` runs `cleanup`, its lambda
+      and `H.termIsZero` in place and reads `getValue` as `hi + lo`;
+      `computeBasicDegenerateDuals` writes out `row_ap:add` for number
+      values as tuning 8 does.
+    - Why it is equivalent: the same reads, comparisons and operations in
+      the same order on the same tables; the bounds are read only where
+      `termIsZero` would use them. The sums are always the real
+      `HighsSparseVectorSum`.
+    - Coupling: tunings 8 and 15 know `HighsSparseVectorSum`'s layout
+      (`values[i]` a HighsCDouble table, `nonzeroinds` a vector).
+    - Time, with tuning 8: planner_2 0.986, alchemy B 0.954.
+16. **transform's bound reads and removals written out; shared default
+    variable bounds.**
+    - What changed: in `HighsTransformedLp.transform` the closures
+      `getLb`, `getUb` and `remove` and the `tmpRhs` subtractions run in
+      place, and per-column and per-call reads are made once; the
+      constructor fills `bestVlb` and `bestVub` with one shared
+      `{ first = -1, second = VarBound() }` per vector.
+    - Why it is equivalent: `slackLower` and `slackUpper` are still
+      called wherever the C++ calls them. Nothing writes to an entry whose
+      column is -1, so the shared entry reads as the C++'s copies.
+    - Time, with tunings 8 and 15: planner_2 0.949, alchemy B 0.941.
+17. **Lifted mixed-integer cover and cMIR temporaries held as pairs.**
+    - What changed: `separateLiftedMixedIntegerCover` keeps `a`, `u`, `m`
+      as pairs of number arrays and every HighsCDouble local and
+      temporary of `phi_l` and `gamma_l` as two numbers; the end of
+      `cmirCutGenerationHeuristic` runs on pairs; `updateViolationAndNorm`
+      and `fast_floor` are written out in the cMIR efficacy loop and in
+      `tryGenerateCut`.
+    - Why it is equivalent: the pair argument of tuning 2, each operator
+      replaced by the pair form of the same operator with the operands in
+      the same order; a value the C++ computes twice from unchanged
+      operands is computed once.
+    - Time, with tunings 8, 15 and 16: planner_2 0.912, alchemy B 0.914.
+18. **The cut pool's sort buffer reuses its pairs.**
+    - What changed: `HighsCutPool.addCut` fills the pair tables left in
+      `sortBuffer` by earlier calls instead of making `Rlen` new ones.
+    - Why it is equivalent: the buffer is private to the pool, every pair
+      is written before the sort reads it, and only the first `Rlen` are
+      read.
+    - Time: within noise offline; one table fewer per cut coefficient.
+    - Tunings 8 and 15 to 18 together: planner_2 0.910, alchemy B 0.923
+      (build output 0.90 to 0.93 per round).
+19. **New vectors sized once.**
+    - What changed: `H.vec`, `H.vecNew` and `H.vecCopy` build the table
+      with one constructor whose last item is `select(2, ...)` or
+      `unpack(...)`, so Lua sizes the array part once. `vecNew` unpacks
+      from a kept table of its fill value (0, -1, 1, false, true, the two
+      infinities; NaN and -0 are tested before the lookup); `unpack` gives
+      at most 4000 values (`UNPACK_MAX`), a longer vector ends with the
+      loop.
+    - Why it is equivalent: the same keys and values; only the split
+      between array and hash part differs, which no code observes.
+    - Extra check: a differential test, every key and value compared, over
+      sizes 0 to 9000 and fills of every kind.
+    - The game: stock Lua 5.1 unpacks about 8000 values; the client's limit
+      is not verified. Before a build with this tuning is used in the game,
+      `/run local t={} for i=1,4000 do t[i]=0 end
+      print(select('#',unpack(t,1,4000)))` must print 4000 there.
+    - Allocation: planner_2 0.983, bench 0.982.
+20. **integralScale and denominator on pairs.**
+    - What changed: their HighsCDouble locals are pairs, each operator
+      replaced by the pair form that is its body; `m[4]` is four locals.
+    - Why it is equivalent: the arguments of tuning 2. A differential test
+      against the old file: 15.8 million calls, no difference.
+21. **HighsHashTree's constructor without `root = nil`.**
+    - What changed: a field given as nil in a table constructor still
+      takes a hash slot; leaving it out makes an empty tree 136 bytes
+      instead of 216. Most trees stay empty.
+    - Why it is equivalent: `root` reads nil either way, and a nil field
+      is invisible to `pairs` and `next`.
+22. **pdqsort's offset blocks reused.**
+    - What changed: `partition_right_branchless` takes its two offset
+      blocks from a small pool and gives them back.
+    - Why it is equivalent: every entry of a block is written before it is
+      read; a sort suspended at `H.tick` keeps its blocks. A differential
+      test of 36,000 sorts, run four at a time in coroutines yielding at
+      every `H.tick`: no difference.
+23. **pair_hash and multiply_modM61 with the u64 helpers written out.**
+    - What changed: the two functions of HighsHash do the 64-bit helper
+      arithmetic in place (made on opt/simplex-hash, taken by opt/alloc).
+    - Why it is equivalent: the same integer operations on the same
+      operands; exact.
+24. **Hashing and random draws with fewer C calls.**
+    - What changed: `popcnt32` counts bytes by a 256-entry table; in
+      `multiply_modM61` the `|` of two halves with no common bits is a
+      `+`; `hash_int` writes out its two `pair_hash` calls with `b = 0`;
+      `floor(x / 2^k)` of a whole `x` is `(x - x % 2^k) / 2^k`, and
+      `floor(x / p) % 2 == 0` is `x % 2p < p`, in `log2i`, HighsRandom and
+      HighsHashTree's chunk and occupation helpers. True xors keep
+      `bit.bxor`.
+    - Why it is equivalent: every operand is a whole number in the range
+      the helper takes, where these forms are exact. A differential test
+      against main's HighsHash, HighsRandom and HighsHashTree: 10.2 million
+      checks on LuaJIT, 3.4 million on lua-5.1; `popcnt32` over every
+      32-bit value.
+25. **Hash of small integer keys and per-index powers kept.**
+    - What changed: `hash_int` and the power that `sparse_combine` and
+      `sparse_inverse_combine` take for an index are kept once computed,
+      in plain arrays, for keys and indices 0 to 32767. The power and the
+      rest of `sparse_combine` are exported as `sparse_power` and
+      `sparse_combine_power` (used by tuning 11).
+    - Why it is equivalent: both are pure functions of the key or index.
+      94 to 99 % of the calls repeat an earlier argument.
+    - Tunings 19 to 25 together (opt/alloc), lua-5.1: planner_1 0.66,
+      planner_2 0.93, bench 0.86, alchemy B 0.93; allocation planner_2
+      0.95, bench 0.97. (A tuning that made a vector sum's entries on
+      their first add was reverted on the branch: tunings 8 and 15 rely on
+      the entry tables.)
+26. **The factor's solves and HVector without math.abs.**
+    - What changed: in HFactor's solves and HVector's tight and saxpy,
+      `abs(x) < kHighsTiny` is `x < kHighsTiny and x > kMinusHighsTiny`,
+      `abs(x) > kHighsTiny` is `x > kHighsTiny or x < kMinusHighsTiny`,
+      `abs(x) >= kHighsTiny` is `x >= kHighsTiny or x <= kMinusHighsTiny`.
+    - Why it is equivalent: for every number the same answer, -0, the
+      infinities and subnormals included; for a NaN both forms are false
+      under IEEE comparisons and both true in the game. A differential test
+      over 1.4 million (x, t) pairs: no difference.
+    - Time on 25fv47: 4.08 s to 3.92 s.
+27. **PRICE, collectAj and the scaling loops tightened.**
+    - What changed: the PRICE loops and collectAj test as in tuning 26 and
+      keep the result's count in a local while their loops run;
+      priceByRowWithSwitch makes its SparseVectorSum only when
+      quad_precision; applyScale and unapplyScale read the outer vector's
+      scale once per vector.
+    - Why it is equivalent: the sum is used only when quad_precision;
+      nothing reads the count while the local holds it; the same operands
+      in the same order.
+28. **buildKernel's helpers and pushes written out.**
+    - What changed: in buildKernel, buildSimple and updateFT the file-local
+      helpers (colDelete, colStoreN, colInsert, colFixMax, rowDelete,
+      rowInsert, the link helpers) and vecPush become their bodies; the
+      column search and the cancellation test drop math.abs as in tuning
+      26.
+    - Why it is equivalent: the helpers are file locals, so nothing can
+      replace them; the same reads and writes in the same order.
+    - Tunings 26 to 28 (opt/factor): 25fv47 0.92 (build output 0.92),
+      planner_1 and planner_2 0.99 to 1.00, alchemy B 0.99.
+29. **The simplex solvers' HVectors taken from a pool.**
+    - What changed: `HVector:renew()` puts a vector back into the state
+      of `HVector.new()` keeping its six tables, and the next `setup()`
+      removes what they held past what it writes (opt/factor);
+      `HVector.fromPool`, `toPool` and `poolFor(owner)` keep renewed
+      vectors per HEkk. On opt/all, `HEkkDual.new` takes its seven and
+      `HEkkPrimal.new` its six vectors from the pool of their HEkk, and
+      `releaseVectors()` gives them back right after each `solve()`
+      returns (three calls in `HEkk:solve`, one in each solver).
+    - Why it is equivalent: renew and setup(size) leave exactly what new
+      and setup(size) leave, key for key. The solvers are locals of the
+      calling function and are not used after `solve()`, and no other
+      object keeps one of the thirteen vectors; a solver made while
+      another is alive gets other vectors. A solve that raises an error
+      keeps its vectors, which only costs the reuse.
+    - Extra check: a copy of the tree that compared every setup after a
+      renew, key for key (`%.17g`) over the vector and its six tables, with
+      a new vector, and emptied every vector between its release and its
+      next use (so that a read after the release would fail), ran all the
+      traces and the suite: 68,366 renewed setups in the traces, no
+      difference, no error.
+    - The build step: HVector's two weak tables (`renewLength`,
+      `poolByOwner`) are in passes2's audited list, as tuning 9's is.
+    - Allocation (opt/factor's scratch copy): bell5 0.83, knap_small_s1
+      0.82.
+    - Left out: HighsTableauSeparator's per-call `rowEpBuffer` could use
+      the pool too; it is 0.3 % (bench) and 0.5 % (planner_2) of the
+      solve's allocation on lua-5.1.
+30. **passes2 back on (audited metamethod line).**
+    - What changed: `P2.METAMETHODS` in `tools/passes2.lua` holds the text
+      of `HighsCDouble.__unm` as tuning 1 rewrote it; that one line had
+      switched cse, fwd and ginline off since.
+    - Why it is equivalent: the audit's condition holds for the new text
+      (it reads its operand and returns a table it makes).
+31. **xinline: calls inlined across files, guarded where the callee can
+    be replaced.**
+    - What changed: `--passes2=xinline,...` inlines methods and functions
+      of any file at their calls, under a guard `if looked_up == F then
+      BODY else looked_up(args) end` (F the function itself), and calls of
+      local functions never assigned and of `H.x` fixed after load
+      unguarded; bodies of up to 12 statements (20 with `xmax=20`).
+    - Why it is equivalent: the body runs exactly when the call would have
+      run that very function, with the arguments evaluated once, in the
+      call's order and after the lookup; the call runs otherwise. Free
+      names of the body are the same variables, or values fixed once the
+      library has loaded. The header of the pass has the full conditions.
+32. **cmath: math.abs, math.floor and math.ceil written out.**
+    - What changed: `--passes2=...,cmath` (with xinline) writes the three
+      out in Lua; the C function is still called where the formula would
+      give NaN.
+    - Why it is equivalent: exact for every double (the proof is above
+      `CMATH_TEXT`); `tools/cmathdiff.lua` checked the formulas against
+      the C functions on 9.1 million values, NaN signs included, under
+      lua-5.1 and the game-like `lua51game`: no difference.
+    - Offline abs is slower written out (14.3 ns against 11.6); in the
+      game a C call costs 54 ns.
+33. **xinline chooses its sites by a call profile.**
+    - What changed: `xprofile=FILE` restricts xinline to functions called
+      at least `xhot` (10,000) times in the profile, hottest guard first.
+      `tools/xprofile.txt` holds the calls of the bench MIP and of
+      planner_1 and planner_2 under the planner's options, by the line of
+      each function's definition; on opt/all it was made again after each
+      merge, because the tunings moved lines (with the stale profile xicp
+      inlined a fifth fewer method calls).
+    - Why it is equivalent: the profile decides only where xinline works,
+      not how.
+    - Memory after load: 10.3 MB, against 15.1 MB for xinline everywhere
+      and 7.3 MB for the source.
+    - The cost model (`tools/gamecost.lua` with the counting interpreter
+      of `tools/lcount/`) predicts, on main's source, 0.769 of the
+      source's game time on the bench for this build (`xicp`), 0.908 for
+      the default build.
+    - Tunings 8 to 33 together: see the table below.
+
+Tunings 8 to 33 together (opt/all against main), lua-5.1, the planner's
+options, CPU seconds of the solve, mean of three rounds with the trees
+alternated on one core, and the share of main's faithful source; bs-1 is
+its first 200 nodes, bench Bench.lua's MIP (`tests/benchgame.lua`, the
+synchronous solve):
+
+| Model | main source | opt/all source | main build | opt/all build |
+|---|---|---|---|---|
+| planner_1 | 5.24 s | 3.28 s (0.626) | 4.72 s (0.901) | 2.92 s (0.556) |
+| planner_2 | 40.73 s | 33.17 s (0.814) | 38.46 s (0.944) | 31.55 s (0.775) |
+| alchemy B | 96.57 s | 77.26 s (0.800) | 90.64 s (0.939) | 72.79 s (0.754) |
+| alchemy cumplan | 97.23 s | 75.08 s (0.772) | 92.35 s (0.950) | 71.82 s (0.739) |
+| bench | 5.14 s | 4.32 s (0.840) | 4.87 s (0.949) | 4.19 s (0.815) |
+| bs-1, 200 nodes | 980.2 s | 789.4 s (0.805) | 903.7 s (0.922) | 725.0 s (0.740) |
+
+The cost model of the game (`tools/gamecost.lua`, calibrated by the
+11.4 s the game measured for main's source on the bench) predicts for the
+bench 11.4 s (main source), 10.4 s (main build), 10.0 s (opt/all source),
+9.1 s (opt/all build), 7.8 s (`xicp`) and 7.7 s (`xic20`); for planner_2
+the ratios 1, 0.918, 0.828, 0.756, 0.700 and 0.704. Offline the passes2
+variants are within 2 % of the plain build: their gain is in the game's
+calls (Lua calls on the bench: 47.4 million in main's source, 30.0
+million in the opt/all build, 11.6 million in `xicp`).
+
 ## Listed differences from HiGHS
 
 - One thread: parallel strong branching, PAMI and task spawning run in order.

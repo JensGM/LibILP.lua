@@ -608,14 +608,15 @@ source.
      | planner_2 | 104.4 s to 56.3 s | 81.3 s to 53.9 s |
      | planner_1 | 11.6 s to 4.7 s | 7.8 s to 4.4 s |
 
-Tunings 8 to 33 come from the engine round of 2026-11-25, made on the
+Tunings 8 to 48 come from the engine round of 2026-11-25, made on the
 branches opt/simplex, opt/search, opt/presolve, opt/cuts, opt/alloc,
-opt/factor and opt/build, each from main at `5dc0a55` (opt/simplex from
-`37fcce4`, the same `src/`), and merged on opt/all. Each branch's notes,
-with its own proofs and times, are in `tests/bench/tuning-<name>.md`.
-Each was proven on its branch, and the merge was proven again against
-main, after the first five branches, after opt/alloc, after opt/factor
-and after each change made on opt/all itself:
+opt/factor, opt/build and opt/domain, each from main at `5dc0a55`
+(opt/simplex from `37fcce4`, the same `src/`), and merged on opt/all.
+Each branch's notes, with its own proofs and times, are in
+`tests/bench/tuning-<name>.md`. Each was proven on its branch, and the
+merge was proven again against main, after the first five branches,
+after opt/alloc, after opt/factor, after opt/domain and after each
+change made on opt/all itself:
 
 - **Traces:** byte-identical, from the source and from the build output,
   on planner_1, planner_2, lot_small_s1, knap_small_s1, 25fv47 and bell5;
@@ -641,8 +642,26 @@ and after each change made on opt/all itself:
 - **Build:** `tools/build.lua --report` runs every pass, passes2 included;
   the build variants `xicp` and `xic20` (tunings 30 to 33) give the same
   traces and case lines.
+- **Solves interleaved:** `tests/bench/interleave.lua` solves models
+  alone and then at once as runAsync jobs that switch at every call of
+  H.tick (or every third, or at the clock through `LibILP.pump`), and
+  compares each solve's trace with its solo trace: planner_1 with
+  lot_small_s1, the bench's MIP with planner_1, planner_1 twice (the
+  second with `random_seed` 7) with lot_small_s1, the bench twice,
+  planner_2 twice and three at once through `LibILP.pump`; on LuaJIT and
+  lua-5.1, on main, on opt/all's source and on its `xicp` build: all
+  identical. The state these tunings keep across calls was checked to be
+  safe that way: the HEkk scratch vectors and the HVector pool are kept
+  per HEkk, and a pooled vector belongs to one solver until it is given
+  back; propagate's table of changed bounds is taken from its domain for
+  the call; the memoised hashes and powers are pure functions of their
+  key; vecNew's fill tables are never handed out; pdqsort's offset
+  blocks are taken out of the pool while a sort uses them; the clique
+  table's lookup edge is filled and read inside one hash table lookup,
+  which never calls H.tick; and no Reason is ever changed after it is
+  made, so a shared one reads the same everywhere.
 
-Times of tunings 8 to 33 are each branch's, on lua-5.1 (under the
+Times of tunings 8 to 48 are each branch's, on lua-5.1 (under the
 planner's options where a planner model is named), as a share of main's
 time.
 
@@ -962,9 +981,80 @@ time.
       of `tools/lcount/`) predicts, on main's source, 0.769 of the
       source's game time on the bench for this build (`xicp`), 0.908 for
       the default build.
-    - Tunings 8 to 33 together: see the table below.
+34. **The activity updates of a bound change written out.**
+    - What changed: `updateActivityLbChange`/`UbChange` compute the delta
+      of `computeDeltaPair` once for both branches (they differed only in
+      the infinity count they change) and write out `pairAdd`,
+      `updateThreshold*Change` and `isRow*Infeasible`; `feastol()` is
+      read once per call; `stdmax` is written out as the build inlines it.
+      The same in `recomputeCapacityThreshold` and
+      `updateThreshold*Change`. CutpoolPropagation's lambdas run as loops
+      over HighsDynamicRowMatrix's column lists.
+    - Why it is equivalent: the same operations in the same order, the
+      same comparisons; every mipsolver method is still called.
+    - Time on planner_2: 40.39 s to 39.24 s.
+35. **changeBound's and backtrack's temporaries dropped.**
+    - What changed: changeBound takes a domain change that is its own
+      (propagate hands over the ones propagateRowUpper/Lower made, which
+      nothing reads again, instead of copying them); doChangeBound works
+      on the three fields, so backtrack makes no HighsDomainChange per
+      undone change; isBinary, isFixed, isChangedCol and vecPush are
+      written out; backtrack calls markPropagateCut only for the reason
+      types it does not return from at once.
+    - Why it is equivalent: no table handed over is read or changed by its
+      maker afterwards; the same writes in the same order.
+36. **The clique table's neighbourhood query written out.**
+    - What changed: queryNeighbourhood runs haveCommonClique and
+      findCommonCliqueId in place, with what depends on the queried vertex
+      read once; the size-two lookups use one file-level edge table.
+    - Why it is equivalent: HighsHashTable.find hashes and compares the
+      key and keeps nothing of it, and it never calls H.tick, so no other
+      solve can refill the edge between the fill and the lookup.
+37. **rowBoundVal written out in propagateRowUpper/Lower**, with the split
+    of val made once per entry (pairTimesNum and pairDivNum made the same
+    split of the same number).
+38. **propagate's table of changed bounds reused.**
+    - What changed: the table is taken from the domain while a call runs
+      (a call made from inside it, or from another solve, gets a new one)
+      and given back at its end.
+    - Why it is equivalent: every slot is written before it is read, and
+      the slots keep nothing a later read could see.
+39. **markPropagate's redundancy checks written out**, rowLower/rowUpper
+    and feastol() asked once per side.
+40. **The objective bound's updates on pairs**
+    (ObjectivePropagation's updateActivity*Change): pairTimesNum and
+    pairSub/pairAdd on objectiveLower's fields.
+41. **isActive written out in propagateConflict**, the two inactive
+    positions held in two locals instead of a new table.
+42. **tightenCoefficients on pairs**: the pair argument of tuning 2.
+43. **extractCliquesFromCut on pairs**; rhs - minact made once; one
+    Reason::unspecified() shared by the calls of one cut.
+44. **Repeated questions asked once in changeBound** (isColIntegral) and
+    adjustedUb/LbPair (feastol).
+45. **applyImplications reads the domain's state directly** (its only
+    caller is HighsDomain:changeBound with the domain itself).
+46. **One Reason shared by the changes of one source** (a row or a cut in
+    propagate, a fixing in addImplications and applyImplications).
+    - Why it is equivalent (also for 43): nothing in the port changes a
+      Reason after it is made (no write to a Reason's `type` or `index`
+      anywhere in src/ or the tests), and main already shares Reasons
+      between a domain and its copies.
+47. **Conflict candidates made only when kept** (explainBoundChange* and
+    explainInfeasibility*).
+48. **getBestVub/Vlb copy the best variable bound once**, with
+    isVubBetter/isVlbBetter written out.
+    - Left as calls on purpose (tunings 34 to 48): `mipsolver:
+      isColIntegral`, `rowLower`, `rowUpper`, `variableType`,
+      `isColContinuous`, and every call on `globaldom` in the clique
+      table: TestDomainOracle and TestCliqueCutOracle replace them.
+    - Build step: the report counts fewer sites in these files where the
+      source now does the work itself (inlinefn 12, stdmax 14, cdscalar
+      statements 12, devirt 7 fewer); no pass is switched off.
+    - Tunings 34 to 48 (opt/domain), lua-5.1: planner_2 0.951 (build
+      output 0.947), alchemy B 0.952 (0.949), bs-1 to 100 nodes 0.910
+      (0.927); allocation on planner_2 0.91.
 
-Tunings 8 to 33 together (opt/all against main), lua-5.1, the planner's
+Tunings 8 to 48 together (opt/all against main), lua-5.1, the planner's
 options, CPU seconds of the solve, mean of three rounds with the trees
 alternated on one core, and the share of main's faithful source; bs-1 is
 its first 200 nodes, bench Bench.lua's MIP (`tests/benchgame.lua`, the

@@ -1054,29 +1054,36 @@ time.
       output 0.947), alchemy B 0.952 (0.949), bs-1 to 100 nodes 0.910
       (0.927); allocation on planner_2 0.91.
 
-Tunings 8 to 48 together (opt/all against main), lua-5.1, the planner's
-options, CPU seconds of the solve, mean of three rounds with the trees
-alternated on one core, and the share of main's faithful source; bs-1 is
-its first 200 nodes, bench Bench.lua's MIP (`tests/benchgame.lua`, the
-synchronous solve):
+Tunings 8 to 48 together (opt/all against main at `5dc0a55`), lua-5.1,
+the planner's options, CPU seconds of the solve, mean of three rounds with
+the trees alternated on one core, and the share of main's faithful source;
+bs-1 is its first 200 nodes, bench Bench.lua's MIP (`tests/benchgame.lua`,
+the synchronous solve):
 
 | Model | main source | opt/all source | main build | opt/all build |
 |---|---|---|---|---|
-| planner_1 | 5.24 s | 3.28 s (0.626) | 4.72 s (0.901) | 2.92 s (0.556) |
-| planner_2 | 40.73 s | 33.17 s (0.814) | 38.46 s (0.944) | 31.55 s (0.775) |
-| alchemy B | 96.57 s | 77.26 s (0.800) | 90.64 s (0.939) | 72.79 s (0.754) |
-| alchemy cumplan | 97.23 s | 75.08 s (0.772) | 92.35 s (0.950) | 71.82 s (0.739) |
-| bench | 5.14 s | 4.32 s (0.840) | 4.87 s (0.949) | 4.19 s (0.815) |
-| bs-1, 200 nodes | 980.2 s | 789.4 s (0.805) | 903.7 s (0.922) | 725.0 s (0.740) |
+| planner_1 | 5.26 s | 3.09 s (0.586) | 4.75 s (0.902) | 2.75 s (0.523) |
+| planner_2 | 40.96 s | 32.00 s (0.781) | 38.50 s (0.940) | 30.28 s (0.739) |
+| alchemy B | 94.18 s | 71.30 s (0.757) | 91.49 s (0.971) | 68.92 s (0.732) |
+| alchemy cumplan | 99.14 s | 69.85 s (0.705) | 91.90 s (0.927) | 66.56 s (0.671) |
+| bench | 5.19 s | 4.29 s (0.828) | 4.89 s (0.943) | 4.08 s (0.787) |
+| bs-1, 200 nodes | 963.0 s | 697.8 s (0.725) | 908.5 s (0.943) | 655.2 s (0.680) |
 
 The cost model of the game (`tools/gamecost.lua`, calibrated by the
 11.4 s the game measured for main's source on the bench) predicts for the
-bench 11.4 s (main source), 10.4 s (main build), 10.0 s (opt/all source),
-9.1 s (opt/all build), 7.8 s (`xicp`) and 7.7 s (`xic20`); for planner_2
-the ratios 1, 0.918, 0.828, 0.756, 0.700 and 0.704. Offline the passes2
-variants are within 2 % of the plain build: their gain is in the game's
-calls (Lua calls on the bench: 47.4 million in main's source, 30.0
-million in the opt/all build, 11.6 million in `xicp`).
+bench 11.4 s (main source), 10.4 s (main build), 9.85 s (opt/all source),
+9.04 s (opt/all build), 7.75 s (`xicp`) and 7.64 s (`xic20`); for
+planner_2 the ratios 1, 0.918, 0.782, 0.724, 0.672 and 0.676. (For the
+source before the domain merge it predicted 10.0 s; the game measured
+9.69 s.) Offline the passes2 variants are within 2 % of the plain build:
+their gain is in the game's calls (Lua calls on the bench: 47.4 million
+in main's source, 29.5 million in the opt/all build, 11.3 million in
+`xicp`).
+
+The build is reproducible (tools/reprocheck.sh): `make`, which writes
+target/ (the folder the game loads) with the `xicp` passes, gives the
+same bytes on every run and under LuaJIT and Lua 5.1. The proofs above
+were run again on that output.
 
 ## Listed differences from HiGHS
 

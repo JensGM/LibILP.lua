@@ -9,3 +9,5 @@ tests/bench/paired/
 tests/bench/results/
 tests/bench/profile/
 tests/bench/drift/
+target/
+target.tmp/

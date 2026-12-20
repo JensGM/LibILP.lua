@@ -1,0 +1,30 @@
+lua51count: Lua 5.1.5 that counts what a solve does, for tools/gamecost.lua
+
+What it counts while __count(true) is on: every VM instruction by opcode and
+by function prototype; every call by callee (a Lua prototype or a C closure),
+by calling prototype and by calling line; tables and Lua closures made; bytes
+allocated. __countdump(path) writes the counts as text, __countreset()
+clears them. It also has a native `bit` library with the semantics of
+tests/bit51.lua (unsigned results, arshift signed), so that bit operations are
+the C calls they are in the game and not Lua code.
+
+The counting changes nothing a program computes: a solve gives the same trace
+under it as under lua-5.1 (tools/gamecost.lua run writes the trace, compare it).
+
+Building (on the desktop; the patch also carries the NaN-comparison logging of
+tests/lua51/nan-compare.patch in lvm.c, inert unless NANCMP_LOG is set):
+
+    curl -LO https://www.lua.org/ftp/lua-5.1.5.tar.gz
+    tar xzf lua-5.1.5.tar.gz && cd lua-5.1.5/src
+    patch -p0 < .../tools/lcount/lcount.patch
+    cp .../tools/lcount/lcount.c .../tools/lcount/lcount.h .
+    FILES=(lapi.c lcode.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c lmem.c lobject.c lopcodes.c
+           lparser.c lstate.c lstring.c ltable.c ltm.c lundump.c lvm.c lzio.c lauxlib.c lbaselib.c
+           ldblib.c liolib.c lmathlib.c loslib.c ltablib.c lstrlib.c loadlib.c linit.c lua.c lcount.c)
+    gcc -O2 -DLUA_USE_POSIX -o lua51count $FILES -lm      (zsh: the array expands to the files)
+
+Then, from the addon folder:
+
+    lua51count tools/gamecost.lua run src.dump
+    LIBILP_BUILD=build lua51count tools/gamecost.lua run build.dump
+    lua-5.1 tools/gamecost.lua report src.dump build.dump --top 30

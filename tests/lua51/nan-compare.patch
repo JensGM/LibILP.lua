@@ -1,0 +1,121 @@
+--- pristine/lua-5.1.5/src/lvm.c	2011-08-17 22:43:11.000000000 +0200
++++ nan-audit/build/src/lvm.c	2026-11-24 20:00:26.512510104 +0100
+@@ -26,6 +26,50 @@
+ #include "ltm.h"
+ #include "lvm.h"
+ 
++/* Test build: report every comparison that has a NaN operand, with the Lua
++** source line, to the file named by the environment variable NANCMP_LOG. */
++static FILE *nancmp_file = NULL;
++static int nancmp_tried = 0;
++void luaV_nancmplevel (lua_State *L, int level, lua_Number a, lua_Number b, const char *op) {
++  if (a == a && b == b) return;
++  if (!nancmp_tried) {
++    const char *name = getenv("NANCMP_LOG");
++    nancmp_tried = 1;
++    if (name) nancmp_file = fopen(name, "a");
++  }
++  if (nancmp_file) {
++    /* each distinct line (site, operands, caller, caller's caller) once */
++    static char *seen[1 << 16];
++    char line[1024];
++    int len = 0, lv;
++    unsigned h = 5381;
++    lua_Debug ar;
++    if (lua_getstack(L, level, &ar) && lua_getinfo(L, "Sl", &ar))
++      len = snprintf(line, sizeof line, "%s:%d %s %s %s", ar.short_src, ar.currentline,
++              (a == a) ? "num" : "nan", op, (b == b) ? "num" : "nan");
++    else
++      len = snprintf(line, sizeof line, "?:0 %s", op);
++    for (lv = level + 1; lv <= level + 2 && len < 900; lv++)
++      if (lua_getstack(L, lv, &ar) && lua_getinfo(L, "Sl", &ar))
++        len += snprintf(line + len, sizeof line - len, " <- %s:%d", ar.short_src, ar.currentline);
++    {
++      const char *p; unsigned i;
++      for (p = line; *p; p++) h = h * 33 + (unsigned char)*p;
++      for (i = h & 0xffff; seen[i]; i = (i + 1) & 0xffff)
++        if (strcmp(seen[i], line) == 0) return;
++      seen[i] = strdup(line);
++    }
++    fprintf(nancmp_file, "%s\n", line);
++    fflush(nancmp_file);
++  }
++}
++#define nancmp(L,a,b,op) luaV_nancmplevel(L, 0, a, b, op)
++/* -DNANGAME: compare as measured in the game: any VM comparison with a NaN operand is true */
++#ifdef NANGAME
++#define GNAN(a,b,r) (((a) != (a) || (b) != (b)) ? 1 : (r))
++#else
++#define GNAN(a,b,r) (r)
++#endif
+ 
+ 
+ /* limit for table tag-method chains (to avoid loops) */
+@@ -227,7 +271,7 @@
+   if (ttype(l) != ttype(r))
+     return luaG_ordererror(L, l, r);
+   else if (ttisnumber(l))
+-    return luai_numlt(nvalue(l), nvalue(r));
++    { nancmp(L, nvalue(l), nvalue(r), "<"); return GNAN(nvalue(l), nvalue(r), luai_numlt(nvalue(l), nvalue(r))); }
+   else if (ttisstring(l))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) < 0;
+   else if ((res = call_orderTM(L, l, r, TM_LT)) != -1)
+@@ -241,7 +285,7 @@
+   if (ttype(l) != ttype(r))
+     return luaG_ordererror(L, l, r);
+   else if (ttisnumber(l))
+-    return luai_numle(nvalue(l), nvalue(r));
++    { nancmp(L, nvalue(l), nvalue(r), "<="); return GNAN(nvalue(l), nvalue(r), luai_numle(nvalue(l), nvalue(r))); }
+   else if (ttisstring(l))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) <= 0;
+   else if ((res = call_orderTM(L, l, r, TM_LE)) != -1)  /* first try `le' */
+@@ -257,7 +301,7 @@
+   lua_assert(ttype(t1) == ttype(t2));
+   switch (ttype(t1)) {
+     case LUA_TNIL: return 1;
+-    case LUA_TNUMBER: return luai_numeq(nvalue(t1), nvalue(t2));
++    case LUA_TNUMBER: nancmp(L, nvalue(t1), nvalue(t2), "=="); return GNAN(nvalue(t1), nvalue(t2), luai_numeq(nvalue(t1), nvalue(t2)));
+     case LUA_TBOOLEAN: return bvalue(t1) == bvalue(t2);  /* true must be 1 !! */
+     case LUA_TLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
+     case LUA_TUSERDATA: {
+@@ -655,8 +699,11 @@
+         lua_Number step = nvalue(ra+2);
+         lua_Number idx = luai_numadd(nvalue(ra), step); /* increment index */
+         lua_Number limit = nvalue(ra+1);
+-        if (luai_numlt(0, step) ? luai_numle(idx, limit)
+-                                : luai_numle(limit, idx)) {
++        L->savedpc = pc;
++        luaV_nancmplevel(L, 0, idx, limit, "for");
++        luaV_nancmplevel(L, 0, step, 0, "forstep");
++        if (GNAN(0, step, luai_numlt(0, step)) ? GNAN(idx, limit, luai_numle(idx, limit))
++                                : GNAN(idx, limit, luai_numle(limit, idx))) {
+           dojump(L, pc, GETARG_sBx(i));  /* jump back */
+           setnvalue(ra, idx);  /* update internal index... */
+           setnvalue(ra+3, idx);  /* ...and external index */
+--- pristine/lua-5.1.5/src/lmathlib.c	2007-12-27 14:02:25.000000000 +0100
++++ nan-audit/build/src/lmathlib.c	2026-11-24 19:21:41.042376797 +0100
+@@ -16,6 +16,8 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
+ 
++void luaV_nancmplevel (lua_State *L, int level, lua_Number a, lua_Number b, const char *op);
++
+ 
+ #undef PI
+ #define PI (3.14159265358979323846)
+@@ -156,6 +158,7 @@
+   int i;
+   for (i=2; i<=n; i++) {
+     lua_Number d = luaL_checknumber(L, i);
++    luaV_nancmplevel(L, 1, d, dmin, "min");
+     if (d < dmin)
+       dmin = d;
+   }
+@@ -170,6 +173,7 @@
+   int i;
+   for (i=2; i<=n; i++) {
+     lua_Number d = luaL_checknumber(L, i);
++    luaV_nancmplevel(L, 1, d, dmax, "max");
+     if (d > dmax)
+       dmax = d;
+   }

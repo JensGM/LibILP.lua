@@ -1,0 +1,4 @@
+Lua 5.1 (PUC-Rio)  load 0.205 s (median of 1)
+  lseu                         run 1  wall   37.758  cpu   37.411  Optimal  obj 1120  nodes 9  iters 1669
+  lot_small_s3                 run 1  wall  141.888  cpu  139.583  Optimal  obj -19796  nodes 9  iters 4669
+  cfl_medium_s1                run 1  wall   87.310  cpu   85.078  Optimal  obj 62817.67  nodes 1  iters 2447
